@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Line endings
+        run: |
+          crlf=$(git ls-files --eol | grep -E '^i/(crlf|mixed)' || true)
+          if [ -n "$crlf" ]; then
+            echo "These files are committed with CRLF line endings:"
+            echo "$crlf"
+            exit 1
+          fi
+
+      - name: Lint
+        run: shellcheck start.sh tests/run.sh tests/stubs/*
+
+      - name: Test
+        run: tests/run.sh
