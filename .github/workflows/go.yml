@@ -1,0 +1,53 @@
+name: Go
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Go
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Formatting
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "These files need gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Module tidiness
+        run: go mod tidy -diff
+
+      - name: Vet
+        run: go vet ./... && go vet -tags e2e ./e2e
+
+      - name: Tests with race detector
+        run: go test -race -count=1 ./...
+
+      - name: Build for macOS
+        run: GOOS=darwin go vet ./...
+
+      - name: Install sshd
+        run: command -v sshd || (sudo apt-get update && sudo apt-get install -y openssh-server)
+
+      - name: End-to-end test with a real sshd
+        run: go test -race -count=1 -tags e2e -v ./e2e
+
+      - name: Known vulnerabilities
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
