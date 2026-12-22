@@ -2,7 +2,7 @@
 # listen <host:port>: accept and drop TCP connections for up to 60 seconds.
 exec perl -MIO::Socket::INET -e '
     alarm 60;
-    my $server = IO::Socket::INET->new(LocalAddr => $ARGV[0], Listen => 5)
+    my $server = IO::Socket::INET->new(LocalAddr => $ARGV[0], Listen => 5, ReuseAddr => 1)
         or die "listen on $ARGV[0]: $@\n";
     while (my $client = $server->accept) { close $client }
 ' "$1"
