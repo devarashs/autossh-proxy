@@ -10,7 +10,7 @@ This script is a simple and user-friendly tool to manage SSH SOCKS proxy connect
 - **Configuration Management:** Saves proxy configurations for easy reuse.
 - **Multiple Proxy Support:** Manage and switch between multiple proxy configurations.
 - **Connection Management:** Start, stop, and list running proxy connections.
-- **Dependency Installation:** Automatically installs required dependencies (autossh, net-tools).
+- **Dependency Installation:** Automatically installs required dependencies.
 - **Proxy Editing and Deletion**: Allows users to modify and delete saved proxy configurations.
 - **Tested on Ubuntu**: This script has been tested and is known to work well on Ubuntu systems. It _may_ work on other Linux distributions, but this is not guaranteed.
 
@@ -57,17 +57,16 @@ The author(s) of this script are not responsible for any misuse or illegal activ
 The script requires the following dependencies:
 
 - `autossh`: For creating and maintaining the SSH tunnel.
-- `net-tools`: For network utilities (e.g., `netstat`).
 - `sed`: For text manipulation.
 - `coreutils`: For checking key file permissions (`stat`).
-- `procps` (`procps-ng` on Fedora and Arch): For finding and stopping processes (`ps`, `pkill`).
-- `grep`: For searching within files
 
 The script includes a function to automatically install these dependencies if they are not already installed. It supports `apt-get`, `yum` and `pacman`. On RHEL and similar systems, enable the EPEL repository first, because it provides `autossh`.
 
 ## Configuration
 
 Proxy configurations are saved in `$HOME/.ssh_settings/proxies.conf`. This file should not be manually edited. Use the script's menu options to manage your proxy configurations.
+
+Starting a proxy waits until the tunnel accepts connections, for at most 20 seconds. On a slow connection, set another limit with `AUTOSSH_PROXY_START_TIMEOUT=25 ./start.sh`. Keep it below 30, the time after which `autossh` retries a failed first connection instead of stopping.
 
 ## Support
 

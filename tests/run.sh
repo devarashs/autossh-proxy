@@ -9,8 +9,6 @@
 # messages, saved files, and the arguments given to other programs. Every test
 # has its own HOME, and a PATH that holds only stubs and a few basic tools, so
 # nothing reaches the real ssh, sudo or package manager.
-#
-# Tests named test_known_bug_N_* record behaviour that issue N will change.
 
 TESTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROXY_BIN="${PROXY_BIN:-$TESTS_DIR/../start.sh}"
@@ -34,15 +32,13 @@ setup() {
     chmod 600 "$KEY"
 
     local tool
-    for tool in awk bash cat chmod grep mkdir mktemp mv perl ps rm sed sleep stat touch tr; do
+    for tool in awk bash cat chmod mkdir mktemp mv perl rm sed sleep stat touch tr; do
         printf '#!/bin/bash\nexec "%s" "$@"\n' "$(type -P "$tool")" > "$BIN/$tool"
     done
     install_stub autossh
     install_stub listen
-    install_stub netstat
     install_stub sudo
-    install_stub refuse ssh
-    install_stub refuse pkill
+    install_stub ssh
     chmod +x "$BIN"/*
 }
 
@@ -77,9 +73,7 @@ save_profile() { # <title> [port] [key]
     echo "$1:${2:-$PORT}:alice:vps.example.com:2222:${3:-$KEY}" >> "$CONFIG"
 }
 
-# Opens a real listener and also declares it to the netstat stub.
 occupy_port() {
-    echo "tcp 0 0 127.0.0.1:$1 0.0.0.0:* LISTEN" > "$STUB_DIR/netstat"
     "$TESTS_DIR/stubs/listen" "127.0.0.1:$1" &
     HELPERS+=("$!")
     eventually can_connect "$1" || fail "the test listener did not start"
@@ -258,6 +252,7 @@ test_start_passes_profile_to_tunnel() {
     assert_tunnel_args -p 2222
     assert_tunnel_args -o "ServerAliveInterval 60"
     assert_tunnel_args -o "ServerAliveCountMax 3"
+    assert_tunnel_args -o "ExitOnForwardFailure=yes"
     assert_tunnel_args -i "$KEY" alice@vps.example.com
 }
 
@@ -283,10 +278,17 @@ test_start_records_process_and_title() {
     assert_file "$PIDS" "${files[0]##*.}:home"
 }
 
+test_start_waits_until_the_tunnel_listens() {
+    save_profile home
+    run 1 1 0
+    assert_output "SOCKS proxy running"
+    can_connect "$PORT" || fail "the tunnel is not listening"
+}
+
 test_start_leaves_tunnel_running_after_exit() {
     save_profile home
     run 1 1 0
-    eventually can_connect "$PORT" || fail "the tunnel is not listening"
+    can_connect "$PORT" || fail "the tunnel is not listening"
 }
 
 test_start_refuses_a_port_in_use() {
@@ -296,6 +298,13 @@ test_start_refuses_a_port_in_use() {
     assert_output "Error: Port $PORT is already in use."
     assert_output "Failed to start proxy."
     [ "$(tunnel_count)" -eq 0 ] || fail "a tunnel was started"
+}
+
+test_start_allows_a_port_that_begins_like_a_used_one() {
+    save_profile home 4108
+    occupy_port 41080
+    run 1 1 0
+    assert_output "SOCKS proxy running on 127.0.0.1:4108 "
 }
 
 test_start_rejects_unknown_profile_number() {
@@ -313,11 +322,27 @@ test_start_exits_when_autossh_is_missing() {
     assert_output "Error: autossh is not installed. Please install it first."
 }
 
-test_known_bug_4_failed_tunnel_is_reported_as_running() {
+test_start_reports_a_tunnel_that_fails() {
     save_profile home
     echo exit > "$STUB_DIR/autossh_mode"
-    run 1 1 0
-    assert_output "SOCKS proxy running on 127.0.0.1:$PORT"
+    run 1 1 2 0
+    assert_output "Permission denied"
+    assert_output "Error: autossh stopped before the tunnel was ready."
+    assert_output "Failed to start proxy."
+    refute_output "SOCKS proxy running"
+    assert_output "No running proxies."
+}
+
+test_start_gives_up_on_a_tunnel_that_never_listens() {
+    save_profile home
+    echo hang > "$STUB_DIR/autossh_mode"
+    AUTOSSH_PROXY_START_TIMEOUT=1 run 1 1 2 0
+    assert_output "Error: The tunnel was not ready after 1 seconds."
+    assert_output "Failed to start proxy."
+    refute_output "SOCKS proxy running"
+    assert_output "No running proxies."
+    local files=("$STUB_DIR"/calls/autossh.*)
+    eventually is_stopped "${files[0]##*.}" || fail "the tunnel is still running"
 }
 
 # --- Listing and closing ---------------------------------------------------
@@ -341,16 +366,39 @@ test_list_shows_running_proxies() {
     assert_output "1 - home (PID: $pid)"
 }
 
+test_list_marks_a_tunnel_that_is_not_connected() {
+    echo hang > "$STUB_DIR/autossh_mode"
+    mkdir -p "$CONFIG_DIR"
+    "$BIN/autossh" -M 0 -N -D "127.0.0.1:$PORT" alice@vps.example.com &
+    local pid=$!
+    eventually tunnel_started || fail "no tunnel was started"
+    echo "$pid:home" > "$PIDS"
+    run 2 0
+    assert_output "1 - home (PID: $pid) - not connected, autossh is trying again"
+}
+
+test_list_drops_stopped_tunnels() {
+    save_profile home
+    run 1 1 0
+    local pid
+    pid="$(sed 's/:.*//' "$PIDS")"
+    kill "$pid"
+    eventually is_stopped "$pid" || fail "the tunnel is still running"
+    run 2 0
+    assert_output "No running proxies."
+}
+
 test_close_stops_the_tunnel() {
     save_profile home
     run 1 1 0
-    eventually can_connect "$PORT" || fail "the tunnel is not listening"
+    can_connect "$PORT" || fail "the tunnel is not listening"
     local pid
     pid="$(sed 's/:.*//' "$PIDS")"
     run 3 1 0
     assert_output "Stopping autossh (PID: $pid)..."
     assert_output "autossh stopped."
-    eventually is_stopped "$pid" || fail "the tunnel is still running"
+    is_stopped "$pid" || fail "the tunnel is still running"
+    assert_file "$PIDS" ""
 }
 
 test_close_rejects_invalid_numbers() {
@@ -360,14 +408,19 @@ test_close_rejects_invalid_numbers() {
     assert_output "invalid proxy number"
 }
 
-test_known_bug_4_close_signals_an_unrelated_process() {
+test_unrelated_process_is_left_alone() {
+    # A saved PID can belong to another program after a restart.
     sleep 60 &
     local other=$!
     HELPERS+=("$other")
-    mkdir -p "$CONFIG_DIR"
+    save_profile home
     echo "$other:home" > "$PIDS"
     run 3 1 0
-    eventually is_stopped "$other" || fail "the other process was left alone"
+    assert_output "No running proxies."
+    echo "$other:home" > "$PIDS"
+    run 5 1 0
+    assert_output "Proxy 'home' deleted."
+    is_running "$other" || fail "the other process was stopped"
 }
 
 # --- Editing and deleting --------------------------------------------------
@@ -450,14 +503,16 @@ test_delete_rejects_invalid_numbers() {
 test_delete_stops_a_running_tunnel() {
     save_profile home
     run 1 1 0
-    eventually can_connect "$PORT" || fail "the tunnel is not listening"
+    can_connect "$PORT" || fail "the tunnel is not listening"
     local pid
     pid="$(sed 's/:.*//' "$PIDS")"
     run 5 1 0
     assert_output "Stopping proxy 'home' (PID: $pid) before deleting..."
+    assert_output "Proxy 'home' stopped."
     assert_output "Proxy 'home' deleted."
     assert_file "$CONFIG" ""
-    eventually is_stopped "$pid" || fail "the tunnel is still running"
+    assert_file "$PIDS" ""
+    is_stopped "$pid" || fail "the tunnel is still running"
 }
 
 # --- Installing dependencies -----------------------------------------------
@@ -473,7 +528,7 @@ test_install_with_apt() {
     run 6 0
     assert_call sudo apt-get
     assert_call apt-get "update"
-    assert_call apt-get "install -y autossh net-tools sed coreutils grep procps"
+    assert_call apt-get "install -y autossh sed coreutils"
     assert_output "Dependencies installed successfully."
     refute_output "Failed to install dependencies."
 }
@@ -482,7 +537,7 @@ test_install_with_yum() {
     install_stub package-manager yum
     run 6 0
     assert_call sudo yum
-    assert_call yum "install -y autossh net-tools sed coreutils grep procps-ng"
+    assert_call yum "install -y autossh sed coreutils"
     assert_output "Dependencies installed successfully."
 }
 
@@ -490,7 +545,7 @@ test_install_with_pacman() {
     install_stub package-manager pacman
     run 6 0
     assert_call sudo pacman
-    assert_call pacman "-S --needed --noconfirm autossh net-tools sed coreutils grep procps-ng"
+    assert_call pacman "-S --needed --noconfirm autossh sed coreutils"
     assert_output "Dependencies installed successfully."
 }
 

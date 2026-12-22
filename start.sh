@@ -8,6 +8,7 @@ KEY_DEFAULT_PATH="$HOME/.ssh/id_rsa"
 SOCKS_BIND_ADDRESS="127.0.0.1" # Define bind address
 CONFIG_FILE="$CONFIG_DIR/proxies.conf" # Store proxy list here
 AUTOSSH_PIDS_FILE="$CONFIG_DIR/autossh_pids" # Store running autossh PIDs
+START_TIMEOUT="${AUTOSSH_PROXY_START_TIMEOUT:-20}" # Seconds to wait for a tunnel; keep it below autossh's 30 second gate time
 
 # Create the directory for profiles and process IDs, private to the user
 ensure_config_dir() {
@@ -89,23 +90,22 @@ get_user_input() {
 # Install dependencies if not already installed
 install_dependencies() {
     echo "Installing necessary dependencies..."
-    # Package names, not command names: ps and pkill are in procps, stat is in coreutils
-    local packages=("autossh" "net-tools" "sed" "coreutils" "grep")
+    local packages=("autossh" "sed" "coreutils")
     local installed=true
 
     # Check if the package manager is available
     if command -v apt-get &> /dev/null; then
         # An unreachable third-party repository should not stop the installation
         sudo apt-get update || echo "Warning: Could not refresh the package lists."
-        sudo apt-get install -y "${packages[@]}" procps || installed=false
+        sudo apt-get install -y "${packages[@]}" || installed=false
     elif command -v yum &> /dev/null; then
-        if ! sudo yum install -y "${packages[@]}" procps-ng; then
+        if ! sudo yum install -y "${packages[@]}"; then
             installed=false
             echo "On RHEL and similar systems, autossh is in the EPEL repository. Enable it and try again."
         fi
     elif command -v pacman &> /dev/null; then
         # No -y: refreshing the lists without a full upgrade can break an Arch system
-        if ! sudo pacman -S --needed --noconfirm "${packages[@]}" procps-ng; then
+        if ! sudo pacman -S --needed --noconfirm "${packages[@]}"; then
             installed=false
             echo "If packages were not found, update your system with 'sudo pacman -Syu' and try again."
         fi
@@ -176,6 +176,63 @@ get_proxy() {
     return 0 # Return 0 for success
 }
 
+# Succeeds if something accepts connections on port $1 of the bind address
+port_is_open() {
+    (exec 3<> "/dev/tcp/$SOCKS_BIND_ADDRESS/$1") 2> /dev/null
+}
+
+# Print the port of the tunnel with PID $1. Fails if that process is not one of
+# our tunnels: a saved PID may since have been given to another program.
+tunnel_port() {
+    local arguments
+    [[ "$1" =~ ^[0-9]+$ ]] || return 1
+    arguments=$(tr '\0' ' ' 2> /dev/null < "/proc/$1/cmdline")
+    [[ "$arguments" =~ autossh\ .*-D\ "$SOCKS_BIND_ADDRESS":([0-9]+)\  ]] || return 1
+    echo "${BASH_REMATCH[1]}"
+}
+
+# Remove tunnels that are no longer running from the PID file
+forget_stopped_tunnels() {
+    [ -f "$AUTOSSH_PIDS_FILE" ] || return 0
+    local pid title running=""
+    while IFS=':' read -r pid title; do
+        if tunnel_port "$pid" > /dev/null; then
+            running+="$pid:$title"$'\n'
+        fi
+    done < "$AUTOSSH_PIDS_FILE"
+    printf '%s' "$running" > "$AUTOSSH_PIDS_FILE"
+}
+
+# Wait until the tunnel with PID $1 accepts connections. ssh opens the port only
+# after it has logged in, so this also shows that the server accepted the key.
+wait_for_tunnel() {
+    local deadline=$((SECONDS + START_TIMEOUT))
+    while kill -0 "$1" 2> /dev/null; do
+        if port_is_open "$port"; then
+            return 0
+        fi
+        if (( SECONDS >= deadline )); then
+            echo "Error: The tunnel was not ready after $START_TIMEOUT seconds."
+            kill "$1" 2> /dev/null
+            return 1
+        fi
+        sleep 0.2
+    done
+    echo "Error: autossh stopped before the tunnel was ready."
+    return 1
+}
+
+# Stop the tunnel with PID $1 and wait up to 5 seconds for it to end
+stop_tunnel() {
+    local deadline=$((SECONDS + 5))
+    tunnel_port "$1" > /dev/null || return 0 # Already stopped
+    kill "$1" 2> /dev/null
+    while tunnel_port "$1" > /dev/null; do
+        (( SECONDS >= deadline )) && return 1
+        sleep 0.2
+    done
+}
+
 # Function to start the autossh tunnel
 start_autossh() {
     if ! command -v autossh &> /dev/null; then
@@ -184,7 +241,7 @@ start_autossh() {
     fi
 
     # Check if the port is in use
-    if netstat -an | grep -q "$SOCKS_BIND_ADDRESS:$port"; then
+    if port_is_open "$port"; then
         echo "Error: Port $port is already in use.  Please choose a different port."
         return 1 # Return 1 to indicate failure
     fi
@@ -194,17 +251,19 @@ start_autossh() {
             -p "$ssh_port" \
             -o "ServerAliveInterval 60" \
             -o "ServerAliveCountMax 3" \
+            -o "ExitOnForwardFailure=yes" \
             -o "StrictHostKeyChecking=no" \
             -o "UserKnownHostsFile=/dev/null" \
             -i "$key_path" "$user@$host" &
     AUTOSSH_PID=$! # Capture the process ID of autossh
-    if [ -z "$AUTOSSH_PID" ]; then
-      echo "Error: autossh failed to start."
-      return 1
+    if ! wait_for_tunnel "$AUTOSSH_PID"; then
+        unset AUTOSSH_PID
+        return 1
     fi
     echo "SOCKS proxy running on $SOCKS_BIND_ADDRESS:$port (PID: $AUTOSSH_PID)"
     # Store the PID and title
     ensure_config_dir
+    forget_stopped_tunnels
     echo "$AUTOSSH_PID:$title" >> "$AUTOSSH_PIDS_FILE" # Append PID and title
     return 0
 }
@@ -213,24 +272,13 @@ start_autossh() {
 stop_autossh() {
     if [ -n "$AUTOSSH_PID" ]; then # Check if variable is set
         local pid="${AUTOSSH_PID%%:*}" # Extract only the PID
-        local title="${AUTOSSH_PID#*:}" # Extract the title
         echo "Stopping autossh (PID: $pid)..."
-        if kill "$pid" &> /dev/null; then
+        if stop_tunnel "$pid"; then
             echo "autossh stopped."
         else
             echo "autossh may not have stopped correctly. PID: $pid"
-            if pkill -f "autossh -M 0 -N -D $SOCKS_BIND_ADDRESS:$port -p $ssh_port -i $key_path $user@$host" > /dev/null 2>&1; then
-                echo "Stopped lingering autossh process."
-            else
-                echo "Failed to stop lingering autossh process."
-            fi
         fi
-
-        # Check if the process is still running
-        if ! ps -p "$pid" &> /dev/null; then
-            echo "Removing stale PID $pid from the running proxies file."
-            sed -i "/^$pid:/d" "$AUTOSSH_PIDS_FILE"
-        fi
+        forget_stopped_tunnels
 
         unset AUTOSSH_PID # Unset the variable
     else
@@ -240,12 +288,22 @@ stop_autossh() {
 
 # Function to list running proxies
 list_running_proxies() {
+    forget_stopped_tunnels
     if [ ! -f "$AUTOSSH_PIDS_FILE" ] || [ ! -s "$AUTOSSH_PIDS_FILE" ]; then
         echo "No running proxies."
         return
     fi
     echo "Running Proxies:"
-    awk -F':' '{print NR " - " $2 " (PID: " $1 ")"} END{ print "" }' "$AUTOSSH_PIDS_FILE"
+    local pid title tunnel_port number=0
+    while IFS=':' read -r pid title; do
+        number=$((number + 1))
+        if tunnel_port=$(tunnel_port "$pid") && port_is_open "$tunnel_port"; then
+            echo "$number - $title (PID: $pid)"
+        else
+            echo "$number - $title (PID: $pid) - not connected, autossh is trying again"
+        fi
+    done < "$AUTOSSH_PIDS_FILE"
+    echo ""
 }
 
 # Function to edit a proxy
@@ -341,25 +399,17 @@ delete_proxy() {
     IFS=':' read -r title port user host ssh_port key_path <<<"$proxy_data" #get title and ssh port
 
     # Stop the proxy if it's running
+    forget_stopped_tunnels
     local running_pid
-    running_pid=$(awk -F':' -v title="$title" '$2==title {print $1}' "$AUTOSSH_PIDS_FILE")
-    if [ -n "$running_pid" ]; then
+    while read -r running_pid; do
         echo "Stopping proxy '$title' (PID: $running_pid) before deleting..."
-        kill "$running_pid"
-        if wait "$running_pid"; then
+        if stop_tunnel "$running_pid"; then
             echo "Proxy '$title' stopped."
-            sed -i "/^$running_pid:/d" "$AUTOSSH_PIDS_FILE" # Remove from running list
         else
-            echo "Proxy '$title' may not have stopped.  Removing from list anyway."
-            # Try to kill any autossh process for this host and port.
-            if pkill -f "autossh -M 0 -N -D $SOCKS_BIND_ADDRESS:$port -p $ssh_port -i $key_path $user@$host"; then
-               echo "Stopped lingering autossh process."
-               sed -i "/^$running_pid:/d" "$AUTOSSH_PIDS_FILE"
-            else
-               echo "Failed to stop lingering autossh process."
-            fi
+            echo "Proxy '$title' may not have stopped. It stays in the list of running proxies."
         fi
-    fi
+    done < <(awk -F':' -v title="$title" '$2==title {print $1}' "$AUTOSSH_PIDS_FILE" 2> /dev/null)
+    forget_stopped_tunnels
     # Delete the line from the config file
     sed -i "$choice d" "$CONFIG_FILE"
     echo "Proxy '$title' deleted."
