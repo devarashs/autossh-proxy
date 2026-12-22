@@ -89,24 +89,39 @@ get_user_input() {
 # Install dependencies if not already installed
 install_dependencies() {
     echo "Installing necessary dependencies..."
-    # List of required packages
-    local packages=("autossh" "net-tools" "sed" "stat" "ps" "grep" "pkill")
+    # Package names, not command names: ps and pkill are in procps, stat is in coreutils
+    local packages=("autossh" "net-tools" "sed" "coreutils" "grep")
+    local installed=true
 
     # Check if the package manager is available
     if command -v apt-get &> /dev/null; then
-        sudo apt-get update
-        sudo apt-get install -y "${packages[@]}"
+        # An unreachable third-party repository should not stop the installation
+        sudo apt-get update || echo "Warning: Could not refresh the package lists."
+        sudo apt-get install -y "${packages[@]}" procps || installed=false
     elif command -v yum &> /dev/null; then
-        sudo yum install -y "${packages[@]}"
+        if ! sudo yum install -y "${packages[@]}" procps-ng; then
+            installed=false
+            echo "On RHEL and similar systems, autossh is in the EPEL repository. Enable it and try again."
+        fi
     elif command -v pacman &> /dev/null; then
-        sudo pacman -Sy --noconfirm "${packages[@]}"
+        # No -y: refreshing the lists without a full upgrade can break an Arch system
+        if ! sudo pacman -S --needed --noconfirm "${packages[@]}" procps-ng; then
+            installed=false
+            echo "If packages were not found, update your system with 'sudo pacman -Syu' and try again."
+        fi
     else
         echo "Error: No supported package manager found. Please install the dependencies manually."
         return 1
     fi
 
-    echo "Dependencies installed successfully."
-    return 0
+    if [ "$installed" = false ]; then
+        echo "Error: The package manager reported a failure."
+        return 1
+    fi
+    if ! command -v autossh &> /dev/null; then
+        echo "Error: autossh is still not available after the installation."
+        return 1
+    fi
 }
 
 # Function to add a proxy to the list
