@@ -1,0 +1,23 @@
+#!/bin/bash
+# Installed as apt-get, yum or pacman. Records each call as one line and, like
+# the real tools, installs nothing and fails if any package name is unknown.
+name="${0##*/}"
+printf '%s\n' "$*" >> "$STUB_DIR/calls/$name"
+[ -f "$STUB_DIR/install_fails" ] && exit 1
+
+case "$name" in
+    apt-get) known=" autossh net-tools sed coreutils procps grep " ;;
+    *)       known=" autossh net-tools sed coreutils procps-ng grep " ;;
+esac
+
+[ "$1" = "update" ] && exit 0
+shift
+for argument in "$@"; do
+    case "$argument" in
+        -*) continue ;;
+    esac
+    if [[ "$known" != *" $argument "* ]]; then
+        echo "stub: unable to locate package $argument" >&2
+        exit 100
+    fi
+done
