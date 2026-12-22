@@ -34,7 +34,7 @@ setup() {
     chmod 600 "$KEY"
 
     local tool
-    for tool in awk bash cat chmod grep mkdir mktemp mv perl ps rm sed sleep stat tr; do
+    for tool in awk bash cat chmod grep mkdir mktemp mv perl ps rm sed sleep stat touch tr; do
         printf '#!/bin/bash\nexec "%s" "$@"\n' "$(type -P "$tool")" > "$BIN/$tool"
     done
     install_stub autossh
@@ -86,6 +86,8 @@ occupy_port() {
 }
 
 can_connect() { (exec 3<> "/dev/tcp/127.0.0.1/$1") 2> /dev/null; }
+# False on Windows, where Git Bash ignores chmod.
+can_change_modes() { [ "$(stat -c %a "$KEY")" = 600 ]; }
 is_running() { kill -0 "$1" 2> /dev/null; }
 is_stopped() { ! is_running "$1"; }
 
@@ -215,19 +217,32 @@ test_add_warns_about_open_key_permissions() {
     assert_output "Proxy 'home' added."
 }
 
-test_known_bug_2_first_profile_is_lost() {
+test_add_saves_the_first_profile() {
     run 1 0 home "$PORT" alice vps.example.com "" "" 0
     assert_output "Proxy 'home' added."
-    [ ! -e "$CONFIG" ] || fail "the profile was saved"
+    assert_file "$CONFIG" "home:$PORT:alice:vps.example.com:22:$KEY"
 }
 
-test_known_bug_2_tilde_is_not_expanded() {
-    mkdir -p "$CONFIG_DIR"
+test_add_keeps_profiles_private() {
+    can_change_modes || return 0
+    run 1 0 home "$PORT" alice vps.example.com "" "" 0
+    [ "$(stat -c %a "$CONFIG_DIR")" = 700 ] || fail "the directory should have mode 700"
+    [ "$(stat -c %a "$CONFIG")" = 600 ] || fail "the profile list should have mode 600"
+}
+
+test_add_expands_tilde() {
     # shellcheck disable=SC2088 # The program receives the tilde as typed
     run 1 0 home "$PORT" alice vps.example.com "" "~/.ssh/id_rsa" 0
-    assert_status 1
-    # shellcheck disable=SC2088
-    assert_output "Error: Private key file not found at '~/.ssh/id_rsa'."
+    assert_file "$CONFIG" "home:$PORT:alice:vps.example.com:22:$KEY"
+    assert_tunnel_args -i "$KEY"
+}
+
+test_add_reports_a_failed_save() {
+    mkdir -p "$CONFIG" # A directory in the way makes the write fail
+    run 1 0 home "$PORT" alice vps.example.com "" "" 0
+    assert_output "Error: Could not save proxy 'home'"
+    refute_output "added."
+    [ "$(tunnel_count)" -eq 0 ] || fail "a tunnel was started"
 }
 
 # --- Starting --------------------------------------------------------------
@@ -377,10 +392,40 @@ test_edit_rejects_invalid_numbers() {
     assert_output "Invalid proxy number."
 }
 
-test_known_bug_2_edit_is_not_saved() {
+test_edit_saves_new_values() {
+    local key="$BOX_HOME/other & key"
+    echo key > "$key"
+    save_profile first
+    save_profile second
+    save_profile third
+    run 4 2 41090 bob other.example.com 22 "$key" 0
+    assert_output "Proxy 'second' updated."
+    assert_file "$CONFIG" "first:$PORT:alice:vps.example.com:2222:$KEY
+second:41090:bob:other.example.com:22:$key
+third:$PORT:alice:vps.example.com:2222:$KEY"
+}
+
+test_edit_expands_tilde() {
+    echo key > "$BOX_HOME/other"
     save_profile home
-    run 4 1 41090 bob other.example.com 22 "" 0
-    assert_output "Proxy 'home' updated."
+    # shellcheck disable=SC2088
+    run 4 1 "" "" "" "" "~/other" 0
+    assert_file "$CONFIG" "home:$PORT:alice:vps.example.com:2222:$BOX_HOME/other"
+}
+
+test_edit_keeps_profiles_private() {
+    can_change_modes || return 0
+    save_profile home
+    run 4 1 41090 "" "" "" "" 0
+    [ "$(stat -c %a "$CONFIG")" = 600 ] || fail "the profile list should have mode 600"
+}
+
+test_edit_reports_a_failed_save() {
+    save_profile home
+    rm "$BIN/mktemp"
+    run 4 1 41090 "" "" "" "" 0
+    assert_output "Error: Could not save proxy 'home'"
+    refute_output "updated."
     assert_file "$CONFIG" "home:$PORT:alice:vps.example.com:2222:$KEY"
 }
 

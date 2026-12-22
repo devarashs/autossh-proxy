@@ -9,6 +9,37 @@ SOCKS_BIND_ADDRESS="127.0.0.1" # Define bind address
 CONFIG_FILE="$CONFIG_DIR/proxies.conf" # Store proxy list here
 AUTOSSH_PIDS_FILE="$CONFIG_DIR/autossh_pids" # Store running autossh PIDs
 
+# Create the directory for profiles and process IDs, private to the user
+ensure_config_dir() {
+    mkdir -p "$CONFIG_DIR" && chmod 700 "$CONFIG_DIR"
+}
+
+# Append a line to the profile list, creating it private to the user
+append_profile() {
+    ensure_config_dir && touch "$CONFIG_FILE" && chmod 600 "$CONFIG_FILE" &&
+        printf '%s\n' "$1" >> "$CONFIG_FILE"
+}
+
+# Replace line number $1 of the profile list with $2
+replace_profile() {
+    local new_file
+    new_file=$(mktemp "$CONFIG_DIR/proxies.XXXXXX") || return 1
+    if NEW_LINE="$2" awk -v number="$1" 'NR == number { print ENVIRON["NEW_LINE"]; next } { print }' \
+            "$CONFIG_FILE" > "$new_file" && mv "$new_file" "$CONFIG_FILE"; then
+        return 0
+    fi
+    rm -f "$new_file"
+    return 1
+}
+
+# Print a path with a leading ~ replaced by the home directory
+expand_tilde() {
+    case "$1" in
+        \~ | \~/*) printf '%s\n' "$HOME${1#\~}" ;;
+        *) printf '%s\n' "$1" ;;
+    esac
+}
+
 # Function to get user input for SSH settings
 get_user_input() {
     read -r -p "Enter the port number for SOCKS proxy (default: $SOCKS_DEFAULT_PORT): " port
@@ -42,6 +73,7 @@ get_user_input() {
 
     read -r -p "Enter the path to your private key (default: $KEY_DEFAULT_PATH): " key_path
     key_path="${key_path:-$KEY_DEFAULT_PATH}"
+    key_path=$(expand_tilde "$key_path")
 
     # Ensure the private key file exists and has correct permissions
     if [ ! -f "$key_path" ]; then
@@ -87,8 +119,10 @@ add_proxy() {
 
     get_user_input # Get the proxy details
 
-    # Append to the proxies.conf file
-    echo "$title:$port:$user:$host:$ssh_port:$key_path" >> "$CONFIG_FILE" # Save ssh port
+    if ! append_profile "$title:$port:$user:$host:$ssh_port:$key_path"; then
+        echo "Error: Could not save proxy '$title' to '$CONFIG_FILE'."
+        return 1
+    fi
     echo "Proxy '$title' added."
 }
 
@@ -108,7 +142,7 @@ get_proxy() {
     read -r -p "Enter the number of the proxy to select (0 to add new): " choice
     if [[ "$choice" -eq 0 ]]; then
         add_proxy
-        return 0 # Return 0 to indicate a new proxy was added.
+        return # Pass on whether the new proxy was saved.
     fi
 
     if ! [[ "$choice" =~ ^[0-9]+$ ]]; then
@@ -155,7 +189,7 @@ start_autossh() {
     fi
     echo "SOCKS proxy running on $SOCKS_BIND_ADDRESS:$port (PID: $AUTOSSH_PID)"
     # Store the PID and title
-    mkdir -p "$CONFIG_DIR" #make sure directory exists
+    ensure_config_dir
     echo "$AUTOSSH_PID:$title" >> "$AUTOSSH_PIDS_FILE" # Append PID and title
     return 0
 }
@@ -256,6 +290,7 @@ edit_proxy() {
 
     read -r -p "Enter new key path (default: $key_path): " new_key_path
     key_path="${new_key_path:-$key_path}"
+    key_path=$(expand_tilde "$key_path")
      if [ ! -f "$key_path" ]; then
         echo "Error: Private key file not found at '$key_path'."
         exit 1
@@ -266,8 +301,10 @@ edit_proxy() {
     fi
 
     # Update the line in the config file
-    # shellcheck disable=SC2154 # The old_* variables are never set, see issue #2
-    sed -i "s/^$title:$old_port:$old_user:$old_host:$old_ssh_port:$old_key_path$/$title:$port:$user:$host:$ssh_port:$key_path/" "$CONFIG_FILE" #save ssh port
+    if ! replace_profile "$choice" "$title:$port:$user:$host:$ssh_port:$key_path"; then
+        echo "Error: Could not save proxy '$title' to '$CONFIG_FILE'."
+        return 1
+    fi
     echo "Proxy '$title' updated."
 }
 
