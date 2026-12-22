@@ -3,6 +3,7 @@
 # $STUB_DIR/calls/autossh.<pid>, then behaves as $STUB_DIR/autossh_mode says:
 #   up    (default) listens on the -D address until it is stopped
 #   exit  fails at once, like a rejected key
+#   changed-key  fails as ssh does when the server key is not the recorded one
 #   hang  stays alive but never listens
 printf '%s\n' "$@" > "$STUB_DIR/tmp.$$"
 mv "$STUB_DIR/tmp.$$" "$STUB_DIR/calls/autossh.$$"
@@ -23,6 +24,11 @@ trap '[ -n "$child" ] && kill "$child"; exit 1' TERM INT
 case "$mode" in
     exit)
         echo "stub: Permission denied (publickey)." >&2
+        exit 1
+        ;;
+    changed-key)
+        echo "@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @" >&2
+        echo "Host key verification failed." >&2
         exit 1
         ;;
     hang)

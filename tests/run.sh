@@ -253,6 +253,8 @@ test_start_passes_profile_to_tunnel() {
     assert_tunnel_args -o "ServerAliveInterval 60"
     assert_tunnel_args -o "ServerAliveCountMax 3"
     assert_tunnel_args -o "ExitOnForwardFailure=yes"
+    assert_tunnel_args -o "StrictHostKeyChecking=accept-new"
+    assert_tunnel_args -o "UserKnownHostsFile=\"$BOX_HOME/.ssh/known_hosts\""
     assert_tunnel_args -i "$KEY" alice@vps.example.com
 }
 
@@ -331,6 +333,26 @@ test_start_reports_a_tunnel_that_fails() {
     assert_output "Failed to start proxy."
     refute_output "SOCKS proxy running"
     assert_output "No running proxies."
+}
+
+test_start_refuses_a_changed_server_key() {
+    save_profile home
+    echo changed-key > "$STUB_DIR/autossh_mode"
+    run 1 1 2 0
+    assert_output "Error: The key of server '[vps.example.com]:2222' is not the one recorded in '$BOX_HOME/.ssh/known_hosts'."
+    assert_output "ssh-keygen -f '$BOX_HOME/.ssh/known_hosts' -R '[vps.example.com]:2222'"
+    assert_output "Failed to start proxy."
+    refute_output "SOCKS proxy running"
+    assert_output "No running proxies."
+}
+
+test_start_needs_a_place_to_record_server_keys() {
+    save_profile home
+    mkdir "$BOX_HOME/.ssh/known_hosts"
+    run 1 1 0
+    assert_output "so the server's key cannot be checked."
+    assert_output "Failed to start proxy."
+    [ "$(tunnel_count)" -eq 0 ] || fail "a tunnel was started"
 }
 
 test_start_gives_up_on_a_tunnel_that_never_listens() {

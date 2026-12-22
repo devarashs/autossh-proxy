@@ -8,6 +8,7 @@ KEY_DEFAULT_PATH="$HOME/.ssh/id_rsa"
 SOCKS_BIND_ADDRESS="127.0.0.1" # Define bind address
 CONFIG_FILE="$CONFIG_DIR/proxies.conf" # Store proxy list here
 AUTOSSH_PIDS_FILE="$CONFIG_DIR/autossh_pids" # Store running autossh PIDs
+KNOWN_HOSTS_FILE="$HOME/.ssh/known_hosts" # Server keys are recorded here, as by plain ssh
 START_TIMEOUT="${AUTOSSH_PROXY_START_TIMEOUT:-20}" # Seconds to wait for a tunnel; keep it below autossh's 30 second gate time
 
 # Create the directory for profiles and process IDs, private to the user
@@ -233,6 +234,23 @@ stop_tunnel() {
     done
 }
 
+# Make sure server keys can be recorded. Without this, ssh would connect anyway
+# and could not notice a changed key next time.
+ensure_known_hosts() {
+    (umask 077 && mkdir -p "${KNOWN_HOSTS_FILE%/*}" && touch "$KNOWN_HOSTS_FILE") 2> /dev/null &&
+        [ -f "$KNOWN_HOSTS_FILE" ] && [ -w "$KNOWN_HOSTS_FILE" ]
+}
+
+# Explain a refused server key
+explain_changed_key() {
+    local server="$host"
+    [ "$ssh_port" = 22 ] || server="[$host]:$ssh_port"
+    echo "Error: The key of server '$server' is not the one recorded in '$KNOWN_HOSTS_FILE'. The connection was refused."
+    echo "Someone may be intercepting the connection, or the server was reinstalled."
+    echo "If you are sure that the server's key was changed, remove the old key and start the proxy again:"
+    echo "  ssh-keygen -f '$KNOWN_HOSTS_FILE' -R '$server'"
+}
+
 # Function to start the autossh tunnel
 start_autossh() {
     if ! command -v autossh &> /dev/null; then
@@ -246,23 +264,39 @@ start_autossh() {
         return 1 # Return 1 to indicate failure
     fi
 
+    if ! ensure_known_hosts; then
+        echo "Error: Cannot write to '$KNOWN_HOSTS_FILE', so the server's key cannot be checked."
+        return 1
+    fi
+
+    # Collects the messages of ssh, to show them together with the result
+    local log
+    ensure_config_dir && log=$(mktemp "$CONFIG_DIR/log.XXXXXX") || return 1
+
     echo "Starting autossh with SOCKS proxy on $SOCKS_BIND_ADDRESS:$port..."
     autossh -M 0 -N -D "$SOCKS_BIND_ADDRESS:$port" \
             -p "$ssh_port" \
             -o "ServerAliveInterval 60" \
             -o "ServerAliveCountMax 3" \
             -o "ExitOnForwardFailure=yes" \
-            -o "StrictHostKeyChecking=no" \
-            -o "UserKnownHostsFile=/dev/null" \
-            -i "$key_path" "$user@$host" &
+            -o "StrictHostKeyChecking=accept-new" \
+            -o "UserKnownHostsFile=\"$KNOWN_HOSTS_FILE\"" \
+            -i "$key_path" "$user@$host" 2> "$log" &
     AUTOSSH_PID=$! # Capture the process ID of autossh
-    if ! wait_for_tunnel "$AUTOSSH_PID"; then
+    local ready=true
+    wait_for_tunnel "$AUTOSSH_PID" || ready=false
+    cat "$log"
+    if [ "$ready" = false ]; then
+        if [[ "$(< "$log")" == *"HOST IDENTIFICATION HAS CHANGED"* ]]; then
+            explain_changed_key
+        fi
+        rm -f "$log"
         unset AUTOSSH_PID
         return 1
     fi
+    rm -f "$log"
     echo "SOCKS proxy running on $SOCKS_BIND_ADDRESS:$port (PID: $AUTOSSH_PID)"
     # Store the PID and title
-    ensure_config_dir
     forget_stopped_tunnels
     echo "$AUTOSSH_PID:$title" >> "$AUTOSSH_PIDS_FILE" # Append PID and title
     return 0
