@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -383,6 +384,33 @@ func TestStartReportsFailures(t *testing.T) {
 	}
 	b.want(exitError, "start", "home")
 	b.wantText(b.stderr, "does not exist")
+}
+
+func TestStartWaitsForAFailedSupervisorToEnd(t *testing.T) {
+	b := newBox(t)
+	b.addHome()
+	// Stand in for a supervisor that has failed, but has not ended yet.
+	run := filepath.Join(b.home, ".autossh-proxy", "run")
+	if err := os.MkdirAll(run, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("unix", filepath.Join(run, "home.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.AfterFunc(500*time.Millisecond, func() { listener.Close() })
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			bufio.NewReader(conn).ReadString('\n')
+			io.WriteString(conn, `{"state": "failed", "detail": "an old failure"}`)
+			conn.Close()
+		}
+	}()
+	b.want(exitOK, "start", "home")
 }
 
 func TestStartKeepsTryingInTheBackground(t *testing.T) {

@@ -59,6 +59,10 @@ func (a *app) spawn(name string, exited chan<- error) error {
 	if err := a.runtime.Prepare(name); err != nil {
 		return err
 	}
+	// A run that has just failed may still be ending.
+	if err := a.runtime.AwaitExit(name); err != nil {
+		return err
+	}
 	// Otherwise the old failure could be taken for the result of this start.
 	if err := a.runtime.ClearFailure(name); err != nil {
 		return err

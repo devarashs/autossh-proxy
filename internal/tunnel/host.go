@@ -52,6 +52,27 @@ func (r Runtime) Forget(name string) {
 	}
 }
 
+// AwaitExit waits for a supervisor that is about to end, so that its socket and
+// lock do not get in the way of the next one.
+func (r Runtime) AwaitExit(name string) error {
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if _, running, err := r.ask(name, requestStatus, time.Second); err != nil {
+			return err
+		} else if running {
+			continue
+		}
+		unlock, err := osutil.Lock(r.file(name, ".lock"), false)
+		if err == nil {
+			unlock()
+			return nil
+		}
+		if !errors.Is(err, osutil.ErrLocked) {
+			return err
+		}
+	}
+	return errors.New("the supervisor of the tunnel is still running")
+}
+
 // ClearFailure forgets why the last run of a profile failed.
 func (r Runtime) ClearFailure(name string) error {
 	err := os.Remove(r.file(name, ".failed"))
@@ -207,16 +228,5 @@ func (r Runtime) Stop(name string) (bool, error) {
 	if !running {
 		return false, nil
 	}
-	// The supervisor has answered, but still has to release its lock.
-	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
-		unlock, err := osutil.Lock(r.file(name, ".lock"), false)
-		if err == nil {
-			unlock()
-			return true, nil
-		}
-		if !errors.Is(err, osutil.ErrLocked) {
-			return true, err
-		}
-	}
-	return true, errors.New("the tunnel stopped, but its supervisor is still running")
+	return true, r.AwaitExit(name) // It has answered, but may not be gone yet
 }
