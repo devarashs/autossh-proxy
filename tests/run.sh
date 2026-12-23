@@ -34,7 +34,7 @@ setup() {
     chmod 600 "$KEY"
 
     local tool
-    for tool in awk bash cat chmod grep mkdir mktemp mv perl ps rm sed sleep stat touch tr; do
+    for tool in awk bash cat chmod grep mkdir mktemp mv perl ps rm sed sleep stat tail touch tr; do
         printf '#!/bin/bash\nexec "%s" "$@"\n' "$(type -P "$tool")" > "$BIN/$tool"
     done
     install_stub autossh
@@ -221,6 +221,14 @@ test_add_saves_the_first_profile() {
     run 1 0 home "$PORT" alice vps.example.com "" "" 0
     assert_output "Proxy 'home' added."
     assert_file "$CONFIG" "home:$PORT:alice:vps.example.com:22:$KEY"
+}
+
+test_add_after_a_line_without_newline() {
+    mkdir -p "$CONFIG_DIR"
+    printf '%s' "first:$PORT:alice:vps.example.com:2222:$KEY" > "$CONFIG"
+    run 1 0 home "$PORT" bob 192.0.2.7 "" "" 0
+    assert_file "$CONFIG" "first:$PORT:alice:vps.example.com:2222:$KEY
+home:$PORT:bob:192.0.2.7:22:$KEY"
 }
 
 test_add_keeps_profiles_private() {
