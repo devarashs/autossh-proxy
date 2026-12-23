@@ -134,6 +134,8 @@ func Install(t testing.TB) *Fake {
 		}
 	}
 	t.Setenv(dirVariable, fake.dir)
+	// With the race detector, every process sleeps for a second when it ends.
+	t.Setenv("GORACE", "atexit_sleep_ms=0")
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	fake.SetMode(Up)
 	fake.SetConfig("stricthostkeychecking ask\nuserknownhostsfile /home/alice/.ssh/known_hosts\nforkafterauthentication no\n")
