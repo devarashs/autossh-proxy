@@ -16,6 +16,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/devarashs/autossh-proxy/internal/osutil"
 	"github.com/devarashs/autossh-proxy/internal/profile"
 )
 
@@ -54,23 +55,29 @@ func sshArgs(listen string, server profile.Server, extra []string) []string {
 // returns the options that have to be added to them. An error means that ssh
 // does not accept its configuration.
 func configuredOptions(ctx context.Context, ssh, listen string, server profile.Server, knownHosts string) ([]string, error) {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, ssh, append([]string{"-G"}, sshArgs(listen, server, nil)...)...)
+	cmd := exec.Command(ssh, append([]string{"-G"}, sshArgs(listen, server, nil)...)...)
+	var output, problems bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &output, &problems
 	cmd.WaitDelay = time.Second
-	output, err := cmd.Output()
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
+	osutil.ConfigureChild(cmd)
+	exited, err := startLocked(cmd)
+	if err == nil {
+		select {
+		case err = <-exited:
+		case <-ctx.Done():
+			osutil.Kill(cmd) // With everything that a Match exec has started
+			<-exited
+			return nil, ctx.Err()
+		}
+	}
+	if err != nil && problems.Len() > 0 {
+		return nil, errors.New("ssh does not accept its configuration: " + printable(problems.String()))
 	}
 	if err != nil {
-		var exit *exec.ExitError
-		if errors.As(err, &exit) && len(exit.Stderr) > 0 {
-			return nil, errors.New("ssh does not accept its configuration: " + printable(string(exit.Stderr)))
-		}
 		return nil, fmt.Errorf("cannot read the ssh configuration: %w", err)
 	}
 	settings := map[string]string{}
-	for line := range strings.Lines(string(output)) {
+	for line := range strings.Lines(output.String()) {
 		name, value, _ := strings.Cut(strings.TrimSpace(line), " ")
 		settings[name] = value
 	}
@@ -84,10 +91,18 @@ func extraOptions(settings map[string]string, knownHosts string) []string {
 	if strict := settings["stricthostkeychecking"]; strict != "true" && strict != "yes" {
 		options = append(options, "StrictHostKeyChecking=accept-new")
 	}
-	// A changed key can only be noticed if keys are kept somewhere.
+	// A changed key can only be noticed if ssh records keys, which it does in
+	// the first file. The other files stay, because their keys count as well.
 	discarded := func(file string) bool { return file == "/dev/null" || file == "none" }
-	if files := strings.Fields(settings["userknownhostsfile"]); !slices.ContainsFunc(files, func(f string) bool { return !discarded(f) }) {
-		options = append(options, `UserKnownHostsFile="`+strings.ReplaceAll(knownHosts, "%", "%%")+`"`)
+	files := strings.Fields(settings["userknownhostsfile"])
+	if len(files) == 0 || discarded(files[0]) {
+		option := `UserKnownHostsFile="` + strings.ReplaceAll(knownHosts, "%", "%%") + `"`
+		for _, file := range files {
+			if !discarded(file) {
+				option += ` "` + file + `"`
+			}
+		}
+		options = append(options, option)
 	}
 	// In the background, ssh would be out of our control. Versions before 8.7
 	// do not know this option, and refuse to start if it is given.
@@ -118,6 +133,10 @@ var (
 	offendingKey     = regexp.MustCompile(`^Offending \S+ key in (.+):\d+$`)
 	keyNotRecorded   = regexp.MustCompile(`^Failed to add the host to the list of known hosts`)
 	explanatoryLines = regexp.MustCompile(`^Load key |are too open\.$|^No \S+ host key is known for |^bind \[|^channel_setup_fwd_listener`)
+	// With a jump host, a second ssh makes the connection to it and prints why
+	// that failed. Then the first ssh prints these.
+	jumpEnded     = regexp.MustCompile(`^Connection (closed|reset) by UNKNOWN port 65535$`)
+	jumpFollowUps = regexp.MustCompile(`^kex_exchange_identification: |^Connection (closed|reset) by UNKNOWN port 65535$`)
 )
 
 const (
@@ -137,6 +156,7 @@ type sshOutput struct {
 // sshMessages is what sshOutput remembers.
 type sshMessages struct {
 	last    string // Last line printed
+	cause   string // Last line that does not merely follow from a failed jump
 	note    string // Last line that explains the one after it
 	tooMany bool
 	changed string // Name under which a changed key is recorded
@@ -181,6 +201,9 @@ func (o *sshOutput) line(line string) {
 	}
 	o.log.Info("ssh: " + line)
 	o.last = line
+	if !jumpFollowUps.MatchString(line) {
+		o.cause = line
+	}
 	if explanatoryLines.MatchString(line) {
 		o.note = line
 	}
@@ -227,19 +250,23 @@ func (o *sshOutput) explain(waitErr error, listen string) (failureKind, string) 
 		}
 		return text
 	}
+	last := o.last
+	if jumpEnded.MatchString(last) && o.cause != "" {
+		last = o.cause
+	}
 	switch {
-	case o.last == serverKeyRefused && o.changed != "":
+	case last == serverKeyRefused && o.changed != "":
 		return failureServerKey, fmt.Sprintf("the server's key is not the one recorded for %s in %s, so the connection was refused. "+
 			"Someone may be intercepting it, or the server was reinstalled. If you are sure that the key was changed, "+
 			"remove the old one with: ssh-keygen -f '%s' -R '%s'", o.changed, o.keyFile, o.keyFile, o.changed)
-	case o.last == serverKeyRefused:
-		return failureServerKey, withNote("the server's key was refused: " + o.last)
-	case o.last == listenFailed:
+	case last == serverKeyRefused:
+		return failureServerKey, withNote("the server's key was refused: " + last)
+	case last == listenFailed:
 		return failureListen, withNote("ssh cannot listen on " + listen)
-	case o.tooMany, loginRefused.MatchString(o.last):
-		return failureLogin, withNote("the server refused the login: " + o.last)
-	case o.last != "":
-		return failureOther, o.last
+	case o.tooMany, loginRefused.MatchString(last):
+		return failureLogin, withNote("the server refused the login: " + last)
+	case last != "":
+		return failureOther, last
 	case waitErr != nil:
 		return failureOther, "ssh ended: " + waitErr.Error()
 	}

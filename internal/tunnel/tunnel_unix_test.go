@@ -3,10 +3,18 @@
 package tunnel
 
 import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/devarashs/autossh-proxy/internal/fakessh"
+	"github.com/devarashs/autossh-proxy/internal/profile"
 )
 
 func TestSupervisorNoticesAFrozenSSH(t *testing.T) {
@@ -39,4 +47,29 @@ func TestSupervisorKillsAnSSHThatDoesNotStop(t *testing.T) {
 	if err := syscall.Kill(pid, 0); err == nil {
 		t.Error("ssh still runs")
 	}
+}
+
+func TestASlowConfigurationIsStoppedCompletely(t *testing.T) {
+	dir := t.TempDir()
+	ssh, pidFile := filepath.Join(dir, "ssh"), filepath.Join(dir, "pid")
+	// Like ssh with a Match exec command that hangs.
+	script := "#!/bin/sh\nsleep 60 &\necho $! > '" + pidFile + "'\nwait\n"
+	if err := os.WriteFile(ssh, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	server := profile.Server{Host: "vps", Port: 22, User: "alice"}
+	if _, err := configuredOptions(ctx, ssh, "127.0.0.1:1080", server, "/k"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("configuredOptions = %v", err)
+	}
+	text, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(text)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the command ends", func() bool { return syscall.Kill(pid, 0) != nil })
 }

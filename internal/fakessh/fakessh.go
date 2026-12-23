@@ -26,6 +26,7 @@ const (
 	Deaf       = "deaf"        // Listens but never answers
 	Refused    = "refused"     // The server cannot be reached
 	Login      = "login"       // The server refuses the key
+	JumpLogin  = "jump-login"  // A jump host refuses the key
 	ChangedKey = "changed-key" // The server's key is not the recorded one
 	Stubborn   = "stubborn"    // Like Up, but ignores a request to stop
 	UnsavedKey = "unsaved-key" // Like Up, but the server's key cannot be recorded
@@ -42,6 +43,9 @@ func Main() {
 		if err != nil {
 			fmt.Fprint(os.Stderr, "command-line: line 0: Bad configuration option: x\r\n")
 			os.Exit(255)
+		}
+		if file, err := os.CreateTemp(dir, "settings-"); err == nil {
+			file.Close()
 		}
 		os.Stdout.Write(config)
 		os.Exit(0)
@@ -66,6 +70,8 @@ func Main() {
 		fail("ssh: connect to host vps.example.com port 22: Connection refused\r\n")
 	case Login:
 		fail("alice@vps.example.com: Permission denied (publickey).\r\n")
+	case JumpLogin:
+		fail("bob@jump: Permission denied (publickey).\r\nConnection closed by UNKNOWN port 65535\r\n")
 	case ChangedKey:
 		fail("@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\r\n" +
 			"Offending ED25519 key in /home/alice/.ssh/known_hosts:7\r\n" +
@@ -168,6 +174,16 @@ func (f *Fake) write(name, content string) {
 	if err := os.Rename(path+".tmp", path); err != nil {
 		f.t.Fatal(err)
 	}
+}
+
+// SettingsRead is how often the settings were asked for with 'ssh -G'.
+func (f *Fake) SettingsRead() int {
+	f.t.Helper()
+	files, err := filepath.Glob(filepath.Join(f.dir, "settings-*"))
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return len(files)
 }
 
 // Call is one run of the fake.

@@ -117,7 +117,8 @@ func TestExtraOptionsNeverWeakenTheUsersSettings(t *testing.T) {
 		{"false", usual, []string{acceptNew}},
 		{"true", usual, nil},
 		{"yes", "/custom/file", nil},
-		{"ask", "/dev/null /custom/file", []string{acceptNew}},
+		{"ask", "/dev/null /custom/file", []string{acceptNew, ours + ` "/custom/file"`}},
+		{"ask", "/custom/file /dev/null", []string{acceptNew}},
 		{"false", "/dev/null", []string{acceptNew, ours}},
 		{"ask", "none", []string{acceptNew, ours}},
 	} {
@@ -172,6 +173,7 @@ func TestSupervisorRetriesARefusedLoginAfterSuccess(t *testing.T) {
 	fake := fakessh.Install(t)
 	s := newTestSupervisor(t, fake)
 	s.LoginGrace = time.Second
+	s.LoginDelay = 200 * time.Millisecond
 	result := make(chan error, 1)
 	go func() { result <- s.Run(t.Context()) }()
 	eventually(t, "the tunnel is up", func() bool { return s.Status().State == StateUp })
@@ -179,8 +181,8 @@ func TestSupervisorRetriesARefusedLoginAfterSuccess(t *testing.T) {
 	killProcess(t, s.Status().SSHPID)
 	select {
 	case err := <-result:
-		if calls := len(fake.Calls()); err == nil || calls < 3 {
-			t.Errorf("Run = %v after %d runs of ssh, want several tries", err, calls)
+		if calls := len(fake.Calls()); err == nil || calls < 3 || calls > 8 {
+			t.Errorf("Run = %v after %d runs of ssh, want some tries, spaced apart", err, calls)
 		}
 	case <-time.After(15 * time.Second):
 		t.Fatal("the supervisor never gives up")
@@ -250,6 +252,9 @@ func TestSupervisorRestartsADroppedConnection(t *testing.T) {
 	if status := s.Status(); status.Restarts != 1 || status.Detail != "" {
 		t.Errorf("status is %+v, want one restart and no problem", status)
 	}
+	if reads := fake.SettingsRead(); reads != 1 {
+		t.Errorf("the ssh configuration was read %d times, want once", reads)
+	}
 }
 
 func TestSupervisorKeepsTryingWhenTheServerIsAway(t *testing.T) {
@@ -269,6 +274,7 @@ func TestSupervisorGivesUpWhenRetryingCannotHelp(t *testing.T) {
 	fake := fakessh.Install(t)
 	for mode, want := range map[string]string{
 		fakessh.Login:      "the server refused the login",
+		fakessh.JumpLogin:  "bob@jump: Permission denied",
 		fakessh.ChangedKey: "ssh-keygen -f '",
 	} {
 		fake.SetMode(mode)
@@ -320,7 +326,14 @@ func TestSSHOutputExplainsFailures(t *testing.T) {
 		{"No ED25519 host key is known for vps and you have requested strict checking.\nHost key verification failed.\n", failureServerKey, "No ED25519 host key is known"},
 		{"banner \x1b[2J\x07end\n", failureOther, "banner  [2J end"},
 		{"", failureOther, "ssh ended without a message"},
+		// A jump host's failure comes before a line about the lost connection.
+		{"Offending ED25519 key in /k:1\nHost key for jump has changed and you have requested strict checking.\nHost key verification failed.\r\nkex_exchange_identification: Connection closed by remote host\r\nConnection closed by UNKNOWN port 65535\r\n",
+			failureServerKey, "ssh-keygen -f '/k' -R 'jump'"},
+		{"bob@jump: Permission denied (publickey).\r\nConnection closed by UNKNOWN port 65535\r\n", failureLogin, "bob@jump: Permission denied"},
+		{"ssh: connect to host jump port 22: Connection refused\r\nConnection closed by UNKNOWN port 65535\r\n", failureOther, "jump port 22: Connection refused"},
+		{"Connection closed by UNKNOWN port 65535\r\n", failureOther, "Connection closed by UNKNOWN"},
 		// Text from a server's banner does not count.
+		{"bob@jump: Permission denied (publickey).\r\nWelcome\r\nConnection closed by UNKNOWN port 65535\r\n", failureOther, "Welcome"},
 		{denied + "Connection to vps closed by remote host.\n", failureOther, "closed by remote host"},
 		{"Access: Permission denied (publickey).\nConnection reset by 192.0.2.1 port 22\n", failureOther, "Connection reset"},
 		{"Notice: Host key verification failed.\n", failureOther, "Notice"},

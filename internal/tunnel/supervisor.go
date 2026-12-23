@@ -54,6 +54,9 @@ type Status struct {
 	Detail string `json:"detail,omitempty"`
 }
 
+// Active reports whether a supervisor works on the tunnel.
+func (s Status) Active() bool { return s.State != StateStopped && s.State != StateFailed }
+
 // PermanentError is a failure that another attempt would only repeat.
 type PermanentError struct{ Reason string }
 
@@ -63,6 +66,7 @@ const (
 	probeInterval = 100 * time.Millisecond
 	probeTimeout  = time.Second
 	stopTimeout   = 5 * time.Second
+	configTimeout = 10 * time.Second
 )
 
 // Supervisor keeps the tunnel of one profile running.
@@ -78,6 +82,11 @@ type Supervisor struct {
 	// LoginGrace is how long after a working connection a refused login still
 	// counts as temporary. A server that restarts may refuse logins for a while.
 	LoginGrace time.Duration
+	// LoginDelay is the least time between two such attempts. Servers often
+	// block an address that fails to log in several times in a short while.
+	LoginDelay time.Duration
+
+	options []string // Extra ssh options. Used only by Run.
 
 	mu     sync.Mutex
 	status Status
@@ -87,7 +96,7 @@ type Supervisor struct {
 func NewSupervisor(p profile.Profile, ssh, knownHosts string, log *slog.Logger) *Supervisor {
 	s := &Supervisor{
 		Profile: p, SSH: ssh, KnownHosts: knownHosts, Log: log,
-		MinDelay: time.Second, MaxDelay: time.Minute, StableAfter: time.Minute, LoginGrace: 10 * time.Minute,
+		MinDelay: time.Second, MaxDelay: time.Minute, StableAfter: time.Minute, LoginGrace: 10 * time.Minute, LoginDelay: 2 * time.Minute,
 	}
 	s.status = Status{Name: p.Name, Listen: p.Listen, Server: s.server().String()}
 	s.setState(StateConnecting, "")
@@ -169,6 +178,9 @@ func (s *Supervisor) Run(ctx context.Context) error {
 			delays.reset()
 		}
 		delay := delays.next()
+		if kind == failureLogin {
+			delay = max(delay, s.LoginDelay)
+		}
 		s.Log.Warn("connection lost", "reason", reason, "retry_in", delay.Round(time.Millisecond))
 		s.setState(StateRetrying, reason)
 		select {
@@ -199,16 +211,23 @@ func (s *Supervisor) attempt(ctx context.Context, server profile.Server) (upFor 
 	if err := checkListen(listen); err != nil {
 		return 0, failureListen, err.Error()
 	}
-	extra, err := configuredOptions(ctx, s.SSH, listen, server, s.KnownHosts)
-	if errors.Is(err, context.DeadlineExceeded) {
-		return 0, failureOther, "ssh took too long to read its configuration"
-	}
-	if err != nil {
-		return 0, failureConfig, err.Error()
+	if s.options == nil {
+		// Once is enough for each start. Reading the configuration can run
+		// commands of the user.
+		configCtx, cancel := context.WithTimeout(ctx, configTimeout)
+		options, err := configuredOptions(configCtx, s.SSH, listen, server, s.KnownHosts)
+		cancel()
+		if errors.Is(err, context.DeadlineExceeded) {
+			return 0, failureOther, "ssh took too long to read its configuration"
+		}
+		if err != nil {
+			return 0, failureConfig, err.Error()
+		}
+		s.options = append([]string{}, options...) // Never nil
 	}
 
 	output := &sshOutput{log: s.Log}
-	cmd := exec.Command(s.SSH, sshArgs(listen, server, extra)...)
+	cmd := exec.Command(s.SSH, sshArgs(listen, server, s.options)...)
 	cmd.Stderr = output
 	cmd.Env = append(os.Environ(), "LC_ALL=C") // Failures are recognised by their text
 	cmd.WaitDelay = 2 * time.Second            // A helper of ssh may keep stderr open

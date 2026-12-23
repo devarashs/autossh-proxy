@@ -462,6 +462,34 @@ func TestStartWaitsForAFailedSupervisorToEnd(t *testing.T) {
 	b.want(exitOK, "start", "home")
 }
 
+func TestTwoStartsAtOnce(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("locking is not supported on Windows")
+	}
+	b := newBox(t)
+	b.addHome()
+	// Stand in for another start that is under way.
+	r := tunnel.Runtime{Dir: filepath.Join(b.home, ".autossh-proxy", "run")}
+	if err := r.Prepare("home"); err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := r.LockStart("home")
+	if err != nil {
+		t.Fatal(err)
+	}
+	begin := time.Now()
+	b.want(exitNotUp, "start", "home", "-wait", "300ms")
+	b.wantText(b.stdout, "already starting")
+	if took := time.Since(begin); took > 3*time.Second {
+		t.Errorf("start took %v", took)
+	}
+	if calls := b.fake.Calls(); len(calls) != 0 {
+		t.Errorf("ssh was started: %v", calls)
+	}
+	unlock()
+	b.want(exitOK, "start", "home")
+}
+
 func TestStartKeepsTryingInTheBackground(t *testing.T) {
 	b := newBox(t)
 	b.addHome()

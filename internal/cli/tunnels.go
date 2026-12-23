@@ -34,14 +34,19 @@ func (a *app) start(args []string) error {
 	}
 	a.warnAbout(p)
 
-	status, err := a.runtime.Status(p)
-	if err != nil {
+	if err := a.runtime.Prepare(p.Name); err != nil {
 		return err
 	}
 	exited := make(chan error, 1)
-	if isRunning(status) {
-		fmt.Fprintf(a.stdout, "%s is already running.\n", p.Name)
-	} else if err := a.spawn(p.Name, exited); err != nil {
+	unlock, err := a.runtime.LockStart(p.Name)
+	if err == nil {
+		defer unlock()
+		err = a.spawn(p.Name, exited)
+	}
+	switch {
+	case errors.Is(err, tunnel.ErrAlreadyRunning), errors.Is(err, tunnel.ErrAlreadyStarting):
+		fmt.Fprintf(a.stdout, "%s: %v.\n", p.Name, err)
+	case err != nil:
 		return err
 	}
 	return a.waitUntilUp(p, *wait, exited)
@@ -56,14 +61,14 @@ func (a *app) spawn(name string, exited chan<- error) error {
 	if err != nil {
 		return err
 	}
-	if err := a.runtime.Prepare(name); err != nil {
+	// Otherwise the old failure could be taken for the result of this start.
+	if err := a.runtime.ClearFailure(name); err != nil {
 		return err
 	}
-	// A run that has just failed may still be ending.
+	// A run that has just failed may still be ending, and save its failure.
 	if err := a.runtime.AwaitExit(name); err != nil {
 		return err
 	}
-	// Otherwise the old failure could be taken for the result of this start.
 	if err := a.runtime.ClearFailure(name); err != nil {
 		return err
 	}

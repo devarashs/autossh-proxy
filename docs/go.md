@@ -59,7 +59,7 @@ autossh-proxy status -json home
 | `failed` | Another attempt would not help: the server refused the key, the server's key changed, the local address cannot be used, or `ssh` rejects its configuration |
 | `stopped` | Not running |
 
-Two of these are temporary once the tunnel has been up: a refused login for 10 minutes, because a server that restarts may refuse logins for a while, and a local port that is taken.
+Two of these are temporary once the tunnel has been up: a refused login for 10 minutes, with 2 minutes between attempts, because a server that restarts may refuse logins for a while, and a local port that is taken.
 
 `up` does not say that the internet works beyond the server. It can take three minutes until `ssh` notices that a connection has silently died.
 
@@ -68,7 +68,9 @@ Two of these are temporary once the tunnel has been up: a refused login for 10 m
 - **Your key:** `ssh` runs without a terminal, so it cannot ask for a passphrase. Load a key that has one into `ssh-agent`. Without `-key`, `ssh` chooses a key as usual.
 - **The server's key** is recorded in your `known_hosts` file the first time you connect. If it is different later, the tunnel stops and explains what to do. Make the first connection from a network you trust, or connect once with plain `ssh` and compare the fingerprint.
 
-Your `~/.ssh/config` applies as well, for example `ProxyJump`. Stricter settings, such as `StrictHostKeyChecking yes`, stay in force. The program always sets its own timeouts and log level, turns off connection sharing, and keeps `ssh` in the foreground.
+Your `~/.ssh/config` applies as well, for example `ProxyJump`. Stricter settings, such as `StrictHostKeyChecking yes`, stay in force. The program always sets its own timeouts and log level, turns off connection sharing, and keeps `ssh` in the foreground. It is read when a tunnel starts, so restart the tunnel after changing it.
+
+With `ProxyJump`, `ssh` starts a second `ssh` for the jump host, which these settings do not reach. Connect to the jump host once with plain `ssh` first, so that its key is known.
 
 ## Local address
 

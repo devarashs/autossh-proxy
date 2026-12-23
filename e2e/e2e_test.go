@@ -19,6 +19,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -193,6 +194,8 @@ type status struct {
 	SSHPID   int    `json:"ssh_pid"`
 	Restarts int    `json:"restarts"`
 	Detail   string `json:"detail"`
+	// Unconfirmed must never be set on Linux.
+	Unconfirmed bool `json:"unconfirmed"`
 }
 
 func (p program) status() status {
@@ -297,6 +300,9 @@ func TestTunnel(t *testing.T) {
 
 	// A dropped connection is reported, and repaired once the network is back.
 	first := p.status()
+	if first.Unconfirmed && runtime.GOOS == "linux" {
+		t.Error("the port is not confirmed to belong to ssh")
+	}
 	n.cut(true)
 	eventually(t, "the drop is noticed", func() bool { s := p.status(); return s.State != "up" && s.Detail != "" })
 	if fetch() == nil {

@@ -14,7 +14,6 @@ import (
 	"text/tabwriter"
 
 	"github.com/devarashs/autossh-proxy/internal/profile"
-	"github.com/devarashs/autossh-proxy/internal/tunnel"
 )
 
 // field is one setting that a user can give as a flag or type at a prompt.
@@ -255,14 +254,10 @@ func (a *app) edit(args []string) error {
 	}
 	a.warnAbout(p)
 	fmt.Fprintf(a.stdout, "Saved %s.\n", name)
-	if status, err := a.runtime.Status(p); err == nil && isRunning(status) {
+	if status, err := a.runtime.Status(p); err == nil && status.Active() {
 		fmt.Fprintf(a.stdout, "The running tunnel keeps its old settings until you stop and start it.\n")
 	}
 	return nil
-}
-
-func isRunning(status tunnel.Status) bool {
-	return status.State != tunnel.StateStopped && status.State != tunnel.StateFailed
 }
 
 func (a *app) list(args []string) error {
