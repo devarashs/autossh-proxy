@@ -1,0 +1,4 @@
+#!/bin/bash
+# Stands in for ssh, which only autossh may start.
+printf '%s\n' "$*" >> "$STUB_DIR/calls/${0##*/}"
+exit 1

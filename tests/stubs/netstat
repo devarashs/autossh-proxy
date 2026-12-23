@@ -1,4 +1,0 @@
-#!/bin/bash
-# Prints the listening sockets that the test declared.
-[ -f "$STUB_DIR/netstat" ] && cat "$STUB_DIR/netstat"
-exit 0

@@ -1,4 +1,0 @@
-#!/bin/bash
-# Installed as ssh and pkill, which must never act on the real system.
-printf '%s\n' "$*" >> "$STUB_DIR/calls/${0##*/}"
-exit 1
