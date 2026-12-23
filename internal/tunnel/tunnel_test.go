@@ -87,7 +87,7 @@ func killProcess(t *testing.T, pid int) {
 
 func TestSSHArguments(t *testing.T) {
 	server := profile.Server{Host: "vps.example.com", Port: 2222, User: "alice", Identity: "/keys/my key"}
-	got := sshArgs("127.0.0.1:1080", server, "/home/a b/100%/known_hosts")
+	got := sshArgs("127.0.0.1:1080", server, "/home/a b/100%/known_hosts", false)
 	want := []string{
 		"-N", "-T", "-D", "127.0.0.1:1080", "-p", "2222",
 		"-o", "ServerAliveInterval=60", "-o", "ServerAliveCountMax=3", "-o", "ConnectTimeout=15",
@@ -100,7 +100,7 @@ func TestSSHArguments(t *testing.T) {
 		t.Errorf("got  %q\nwant %q", got, want)
 	}
 	server.Identity = ""
-	if got := sshArgs("127.0.0.1:1080", server, "/k"); strings.Contains(strings.Join(got, " "), " -i ") {
+	if got := sshArgs("127.0.0.1:1080", server, "/k", false); strings.Contains(strings.Join(got, " "), " -i ") {
 		t.Errorf("a key is named although the profile has none: %q", got)
 	}
 }

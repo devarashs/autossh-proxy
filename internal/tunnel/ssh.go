@@ -17,15 +17,22 @@ import (
 
 // sshArgs builds the ssh command line. The options come before anything in
 // the user's own ssh configuration, which still applies to the rest.
-func sshArgs(listen string, server profile.Server, knownHosts string) []string {
+//
+// With hasAlternative, ssh gives up on a silent server sooner, because another
+// server can take over.
+func sshArgs(listen string, server profile.Server, knownHosts string, hasAlternative bool) []string {
+	aliveInterval, connectTimeout := "60", "15"
+	if hasAlternative {
+		aliveInterval, connectTimeout = "10", "10"
+	}
 	args := []string{
 		"-N", "-T",
 		"-D", listen,
 		"-p", strconv.Itoa(server.Port),
-		// Notice a dead connection after three minutes.
-		"-o", "ServerAliveInterval=60",
+		// Notice a dead connection after three intervals without a reply.
+		"-o", "ServerAliveInterval=" + aliveInterval,
 		"-o", "ServerAliveCountMax=3",
-		"-o", "ConnectTimeout=15",
+		"-o", "ConnectTimeout=" + connectTimeout,
 		// Without this, ssh stays connected when it cannot open the port.
 		"-o", "ExitOnForwardFailure=yes",
 		// Record the key of a new server, and refuse a key that changed.

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -25,9 +26,12 @@ type Profile struct {
 	Name string `json:"name"`
 	// Listen is the local SOCKS address, always as host:port.
 	Listen string `json:"listen"`
-	// Servers is a list in order of preference. For now only the first one
-	// is used.
+	// Servers is a list in order of preference. When one fails, the next one
+	// takes over.
 	Servers []Server `json:"servers"`
+	// CheckURL is a web page that must be reachable through the tunnel. When
+	// empty, only the connection to the server is checked.
+	CheckURL string `json:"check_url,omitempty"`
 }
 
 // Server is one SSH server to connect to.
@@ -65,10 +69,18 @@ func (p Profile) Validate() error {
 	if len(p.Servers) == 0 {
 		return errors.New("the profile has no server")
 	}
-	for _, server := range p.Servers {
+	for i, server := range p.Servers {
 		if err := server.Validate(); err != nil {
 			return err
 		}
+		for _, earlier := range p.Servers[:i] {
+			if server.String() == earlier.String() {
+				return fmt.Errorf("server %s is listed twice", server)
+			}
+		}
+	}
+	if p.CheckURL != "" {
+		return ValidateCheckURL(p.CheckURL)
 	}
 	return nil
 }
@@ -117,6 +129,16 @@ func ValidateUser(user string) error {
 	}
 	if user[0] == '-' || strings.ContainsFunc(user, invalid) {
 		return fmt.Errorf("user %q contains characters that ssh does not accept", user)
+	}
+	return nil
+}
+
+// ValidateCheckURL accepts web addresses without a user name or password,
+// which would end up in logs.
+func ValidateCheckURL(text string) error {
+	address, err := url.Parse(text)
+	if err != nil || address.Scheme != "http" && address.Scheme != "https" || address.Hostname() == "" || address.User != nil {
+		return fmt.Errorf("check URL %q must be an http or https address without a user name", text)
 	}
 	return nil
 }

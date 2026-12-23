@@ -21,7 +21,8 @@ const dirVariable = "FAKE_SSH_DIR"
 
 // Modes of the fake, chosen with Fake.SetMode.
 const (
-	Up         = "up"          // Answers as a SOCKS proxy until stopped
+	Up         = "up"          // Works as a SOCKS proxy until stopped
+	NoExit     = "no-exit"     // Like Up, but nothing can be reached through it
 	Hang       = "hang"        // Runs but never listens
 	Deaf       = "deaf"        // Listens but never answers
 	Refused    = "refused"     // The server cannot be reached
@@ -43,7 +44,11 @@ func Main() {
 	if err := os.Rename(call+".tmp", call); err != nil {
 		panic(err)
 	}
-	mode, err := os.ReadFile(filepath.Join(dir, "mode"))
+	_, host, _ := strings.Cut(os.Args[len(os.Args)-1], "@")
+	mode, err := os.ReadFile(filepath.Join(dir, "mode-"+host))
+	if err != nil {
+		mode, err = os.ReadFile(filepath.Join(dir, "mode"))
+	}
 	if err != nil {
 		panic(err)
 	}
@@ -86,8 +91,29 @@ func Main() {
 				time.Sleep(time.Minute)
 			}
 			conn.Write([]byte{5, 0})
+			if string(mode) != NoExit {
+				proxy(conn)
+			}
 		}()
 	}
+}
+
+// proxy serves one SOCKS5 request for an IPv4 address, which is all that the
+// tests need.
+func proxy(client net.Conn) {
+	var request [10]byte
+	if _, err := io.ReadFull(client, request[:]); err != nil || request[3] != 1 {
+		return
+	}
+	port := int(request[8])<<8 | int(request[9])
+	server, err := net.Dial("tcp", net.JoinHostPort(net.IP(request[4:8]).String(), strconv.Itoa(port)))
+	if err != nil {
+		return
+	}
+	defer server.Close()
+	client.Write([]byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0})
+	go io.Copy(server, client)
+	io.Copy(client, server)
 }
 
 // Fake controls the installed fake.
@@ -128,7 +154,18 @@ func Install(t testing.TB) *Fake {
 // SetMode decides what the next run of the fake does.
 func (f *Fake) SetMode(mode string) {
 	f.t.Helper()
-	path := filepath.Join(f.dir, "mode")
+	f.write("mode", mode)
+}
+
+// SetHostMode is like SetMode, for connections to one host.
+func (f *Fake) SetHostMode(host, mode string) {
+	f.t.Helper()
+	f.write("mode-"+host, mode)
+}
+
+func (f *Fake) write(name, mode string) {
+	f.t.Helper()
+	path := filepath.Join(f.dir, name)
 	if err := os.WriteFile(path+".tmp", []byte(mode), 0o600); err != nil {
 		f.t.Fatal(err)
 	}
@@ -141,6 +178,12 @@ func (f *Fake) SetMode(mode string) {
 type Call struct {
 	PID  int
 	Args []string
+}
+
+// Host is the server that the run connected to.
+func (c Call) Host() string {
+	_, host, _ := strings.Cut(c.Args[len(c.Args)-1], "@")
+	return host
 }
 
 // Calls returns all runs so far, oldest first.

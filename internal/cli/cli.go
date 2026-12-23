@@ -37,6 +37,8 @@ Profiles:
   edit NAME      change a profile
   list           show all profiles
   remove NAME    stop and delete a profile
+  add-server NAME          add a server that takes over when the others fail
+  remove-server NAME N     remove server number N
   import [FILE]  copy profiles from a proxies.conf file
 
 Tunnels:
@@ -45,6 +47,7 @@ Tunnels:
   status [NAME]  show whether tunnels are up
   logs NAME      show the latest log lines
   run NAME       run a tunnel in the foreground
+  systemd-unit   print a systemd user unit
 
 Other:
   version        show the version
@@ -113,6 +116,7 @@ func (a *app) run(args []string) error {
 
 	commands := map[string]func([]string) error{
 		"add": a.add, "edit": a.edit, "list": a.list, "remove": a.remove, "import": a.importLegacy,
+		"add-server": a.addServer, "remove-server": a.removeServer, "systemd-unit": a.systemdUnit,
 		"start": a.start, "stop": a.stop, "status": a.status, "logs": a.logs, "run": a.runForeground,
 	}
 	command, ok := commands[name]
@@ -168,7 +172,7 @@ func parse(flags *flag.FlagSet, args []string, atLeast, atMost int) ([]string, e
 		args = flags.Args()[1:]
 	}
 	if len(positional) < atLeast {
-		return nil, usageError{"a profile name is required"}
+		return nil, usageError{"not enough arguments"}
 	}
 	if len(positional) > atMost {
 		return nil, usageError{fmt.Sprintf("unexpected argument %q", positional[atMost])}
