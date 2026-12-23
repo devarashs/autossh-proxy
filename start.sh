@@ -17,8 +17,12 @@ ensure_config_dir() {
 
 # Append a line to the profile list, creating it private to the user
 append_profile() {
-    ensure_config_dir && touch "$CONFIG_FILE" && chmod 600 "$CONFIG_FILE" &&
-        printf '%s\n' "$1" >> "$CONFIG_FILE"
+    ensure_config_dir && touch "$CONFIG_FILE" && chmod 600 "$CONFIG_FILE" || return 1
+    # A file edited by hand may lack the final newline
+    if [ -n "$(tail -c 1 "$CONFIG_FILE")" ]; then
+        echo >> "$CONFIG_FILE" || return 1
+    fi
+    printf '%s\n' "$1" >> "$CONFIG_FILE"
 }
 
 # Replace line number $1 of the profile list with $2
