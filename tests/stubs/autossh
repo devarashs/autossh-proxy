@@ -4,6 +4,8 @@
 #   up    (default) listens on the -D address until it is stopped
 #   exit  fails at once, like a rejected key
 #   hang  stays alive but never listens
+#   taken like hang, while a program that is not its child listens on the port
+#   slow  like up, but needs two seconds to stop
 printf '%s\n' "$@" > "$STUB_DIR/tmp.$$"
 mv "$STUB_DIR/tmp.$$" "$STUB_DIR/calls/autossh.$$"
 
@@ -18,7 +20,7 @@ done
 
 child=
 # As the real autossh does, stop the child and exit 1 when terminated.
-trap '[ -n "$child" ] && kill "$child"; exit 1' TERM INT
+trap '[ "$mode" = slow ] && sleep 2; [ -n "$child" ] && kill "$child"; exit 1' TERM INT
 
 case "$mode" in
     exit)
@@ -26,6 +28,13 @@ case "$mode" in
         exit 1
         ;;
     hang)
+        sleep 60 &
+        ;;
+    taken)
+        (
+            listen "$address" &
+            echo "$!" > "$STUB_DIR/other_listener"
+        )
         sleep 60 &
         ;;
     *)

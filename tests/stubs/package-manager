@@ -10,7 +10,10 @@ case "$name" in
     *)       known=" autossh net-tools sed coreutils procps-ng grep " ;;
 esac
 
-[ "$1" = "update" ] && exit 0
+if [ "$1" = "update" ]; then
+    [ -f "$STUB_DIR/update_fails" ] && exit 100
+    exit 0
+fi
 shift
 for argument in "$@"; do
     case "$argument" in

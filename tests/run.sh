@@ -32,7 +32,7 @@ setup() {
     chmod 600 "$KEY"
 
     local tool
-    for tool in awk bash cat chmod mkdir mktemp mv perl rm sed sleep stat tail touch tr; do
+    for tool in awk bash cat chmod mkdir mktemp mv perl readlink rm sed sleep stat tail touch tr; do
         printf '#!/bin/bash\nexec "%s" "$@"\n' "$(type -P "$tool")" > "$BIN/$tool"
     done
     install_stub autossh
@@ -49,6 +49,7 @@ teardown() {
     done
     # A tunnel that has only just started may not have recorded its call yet.
     [ -f "$PIDS" ] && sed "s/:.*//" "$PIDS" | while read -r file; do kill "$file" 2> /dev/null; done
+    [ -f "$STUB_DIR/other_listener" ] && kill "$(cat "$STUB_DIR/other_listener")" 2> /dev/null
     [ ${#HELPERS[@]} -gt 0 ] && kill "${HELPERS[@]}" 2> /dev/null
     wait 2> /dev/null
     rm -rf "$BOX"
@@ -113,6 +114,17 @@ assert_file() { # <file> <exact content>
 $2
     but it holds:
 $actual"
+}
+
+# Only Linux tells which program owns a port. Git Bash does not.
+can_confirm_owner() { [ -r /proc/net/tcp ]; }
+
+assert_running() { # <port>
+    if can_confirm_owner; then
+        assert_output "SOCKS proxy running on 127.0.0.1:$1 (PID: "
+    else
+        assert_output "Port $1 is in use, but cannot confirm that it is by this proxy (PID: "
+    fi
 }
 
 tunnel_count() {
@@ -254,7 +266,7 @@ test_start_passes_profile_to_tunnel() {
     run 1 1 0
     assert_output "1 - home"
     assert_output "Selected proxy: home"
-    assert_output "SOCKS proxy running on 127.0.0.1:$PORT (PID: "
+    assert_running "$PORT"
     assert_tunnel_args -N
     assert_tunnel_args -D "127.0.0.1:$PORT"
     assert_tunnel_args -p 2222
@@ -289,7 +301,7 @@ test_start_records_process_and_title() {
 test_start_waits_until_the_tunnel_listens() {
     save_profile home
     run 1 1 0
-    assert_output "SOCKS proxy running"
+    assert_running "$PORT"
     can_connect "$PORT" || fail "the tunnel is not listening"
 }
 
@@ -312,7 +324,7 @@ test_start_allows_a_port_that_begins_like_a_used_one() {
     save_profile home 4108
     occupy_port 41080
     run 1 1 0
-    assert_output "SOCKS proxy running on 127.0.0.1:4108 "
+    assert_running 4108
 }
 
 test_start_rejects_unknown_profile_number() {
@@ -374,6 +386,42 @@ test_list_shows_running_proxies() {
     assert_output "1 - home (PID: $pid)"
 }
 
+test_start_does_not_trust_another_listener() {
+    save_profile home
+    echo taken > "$STUB_DIR/autossh_mode"
+    AUTOSSH_PROXY_START_TIMEOUT=3 run 1 1 0
+    refute_output "SOCKS proxy running"
+    if can_confirm_owner; then
+        assert_output "Failed to start proxy."
+    else
+        assert_output "cannot confirm"
+    fi
+}
+
+test_start_reads_the_timeout_as_a_decimal_number() {
+    save_profile home
+    echo exit > "$STUB_DIR/autossh_mode"
+    AUTOSSH_PROXY_START_TIMEOUT=08 run 1 1 0
+    assert_output "Error: autossh stopped before the tunnel was ready."
+    refute_output "value too great"
+}
+
+test_list_does_not_trust_another_listener() {
+    occupy_port "$PORT"
+    echo hang > "$STUB_DIR/autossh_mode"
+    mkdir -p "$CONFIG_DIR"
+    "$BIN/autossh" -M 0 -N -D "127.0.0.1:$PORT" alice@vps.example.com &
+    local pid=$!
+    eventually tunnel_started || fail "no tunnel was started"
+    echo "$pid:home" > "$PIDS"
+    run 2 0
+    if can_confirm_owner; then
+        assert_output "1 - home (PID: $pid) - not connected, another program uses port $PORT"
+    else
+        assert_output "1 - home (PID: $pid) - port $PORT is in use, but cannot confirm"
+    fi
+}
+
 test_list_marks_a_tunnel_that_is_not_connected() {
     echo hang > "$STUB_DIR/autossh_mode"
     mkdir -p "$CONFIG_DIR"
@@ -407,6 +455,17 @@ test_close_stops_the_tunnel() {
     assert_output "autossh stopped."
     is_stopped "$pid" || fail "the tunnel is still running"
     assert_file "$PIDS" ""
+}
+
+test_close_waits_until_the_tunnel_has_ended() {
+    save_profile home
+    echo slow > "$STUB_DIR/autossh_mode"
+    run 1 1 0
+    local pid
+    pid="$(sed 's/:.*//' "$PIDS")"
+    run 3 1 0
+    is_stopped "$pid" || fail "the tunnel is still running"
+    assert_output "autossh stopped."
 }
 
 test_close_rejects_invalid_numbers() {
@@ -523,6 +582,20 @@ test_delete_stops_a_running_tunnel() {
     is_stopped "$pid" || fail "the tunnel is still running"
 }
 
+test_delete_compares_titles_as_text() {
+    save_profile 10 41081
+    save_profile 010 41082
+    save_profile 'my\new' 41083
+    run 1 1 1 2 1 3 5 2 5 2 0
+    assert_output "Stopping proxy '010'"
+    assert_output "Stopping proxy 'my\new'"
+    refute_output "Stopping proxy '10'"
+    can_connect 41081 || fail "the tunnel of another profile was stopped"
+    if can_connect 41082 || can_connect 41083; then
+        fail "a tunnel of a deleted profile still runs"
+    fi
+}
+
 # --- Installing dependencies -----------------------------------------------
 
 test_install_without_package_manager_fails() {
@@ -567,6 +640,15 @@ test_install_reports_failure() {
         refute_output "Dependencies installed successfully."
         rm "$BIN/$manager"
     done
+}
+
+test_install_continues_when_the_update_fails() {
+    install_stub package-manager apt-get
+    touch "$STUB_DIR/update_fails"
+    run 6 0
+    assert_output "Warning: Could not refresh the package lists."
+    assert_call apt-get "install -y autossh sed coreutils"
+    assert_output "Dependencies installed successfully."
 }
 
 test_install_reports_missing_autossh() {
