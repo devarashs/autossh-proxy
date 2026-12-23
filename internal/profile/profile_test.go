@@ -40,7 +40,7 @@ func TestParseListen(t *testing.T) {
 			t.Errorf("ParseListen(%q) = %q, %v; want %q", text, got, err, want)
 		}
 	}
-	for _, text := range []string{"", "0", "70000", "abc", ":1080", "*:1080", "example.com:1080", "::1:1080", "-1"} {
+	for _, text := range []string{"", "0", "70000", "abc", ":1080", "*:1080", "example.com:1080", "::1:1080", "-1", "[fe80::1%a b]:1080"} {
 		if got, err := ParseListen(text); err == nil {
 			t.Errorf("ParseListen(%q) = %q, want an error", text, got)
 		}
@@ -58,8 +58,22 @@ func TestIsLoopback(t *testing.T) {
 	}
 }
 
+func TestOverlaps(t *testing.T) {
+	for _, test := range []struct {
+		a, b string
+		want bool
+	}{
+		{"127.0.0.1:1", "127.0.0.1:1", true}, {"localhost:1", "127.0.0.1:1", true}, {"0.0.0.0:1", "127.0.0.1:1", true},
+		{"127.0.0.1:1", "127.0.0.1:2", false}, {"127.0.0.1:1", "192.0.2.1:1", false},
+	} {
+		if Overlaps(test.a, test.b) != test.want || Overlaps(test.b, test.a) != test.want {
+			t.Errorf("Overlaps(%q, %q) should be %v", test.a, test.b, test.want)
+		}
+	}
+}
+
 func TestValidateRejectsValuesThatSSHWouldMisread(t *testing.T) {
-	for _, host := range []string{"", "-oProxyCommand=x", "a b", "a;b", "$(x)", "user@host"} {
+	for _, host := range []string{"", "-oProxyCommand=x", "a b", "a;b", "$(x)", "user@host", "fe80::1%a\nb", "fe80::1%$(x)", "fe80::1%"} {
 		if ValidateHost(host) == nil {
 			t.Errorf("host %q was accepted", host)
 		}

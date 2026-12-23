@@ -15,7 +15,6 @@ import (
 	"text/tabwriter"
 
 	"github.com/devarashs/autossh-proxy/internal/profile"
-	"github.com/devarashs/autossh-proxy/internal/tunnel"
 )
 
 // field is one setting that a user can give as a flag or type at a prompt.
@@ -128,6 +127,13 @@ func (a *app) warnAbout(p profile.Profile) {
 		key := server.Identity
 		if info, err := os.Stat(key); err == nil && runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
 			a.warn("other users can access the private key %s, so ssh will not use it. Run: chmod 600 '%s'", key, key)
+		}
+	}
+	if profiles, err := a.store.Load(); err == nil {
+		for _, other := range profiles {
+			if other.Name != p.Name && profile.Overlaps(p.Listen, other.Listen) {
+				a.warn("%s uses the same local address as %s, so only one of them can run at a time", p.Name, other.Name)
+			}
 		}
 	}
 }
@@ -276,7 +282,7 @@ func (a *app) replace(p profile.Profile) error {
 	}
 	a.warnAbout(p)
 	fmt.Fprintf(a.stdout, "Saved %s.\n", p.Name)
-	if status, err := a.runtime.Status(p); err == nil && isRunning(status) {
+	if status, err := a.runtime.Status(p); err == nil && status.Active() {
 		fmt.Fprintf(a.stdout, "The running tunnel keeps its old settings until you stop and start it.\n")
 	}
 	return nil
@@ -334,10 +340,6 @@ func (a *app) removeServer(args []string) error {
 	}
 	p.Servers = slices.Delete(p.Servers, number-1, number)
 	return a.replace(p)
-}
-
-func isRunning(status tunnel.Status) bool {
-	return status.State != tunnel.StateStopped && status.State != tunnel.StateFailed
 }
 
 func (a *app) list(args []string) error {
@@ -459,6 +461,7 @@ func (a *app) importLegacy(args []string) error {
 		if err := checkKey(p.Servers[0].Identity); err != nil {
 			a.warn("%s: %v", result.Name, err)
 		}
+		a.warnAbout(p)
 	}
 	if failed > 0 {
 		return fmt.Errorf("%d of %d lines could not be imported", failed, len(results))

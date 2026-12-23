@@ -46,27 +46,31 @@ autossh-proxy add home -host vps.example.com -user alice -port 22 -key ~/.ssh/id
 autossh-proxy status -json home
 ```
 
-`list` and `status` print JSON with `-json`. The exit codes are 0 for success, 1 for an error, 2 for wrong usage, and 3 when a tunnel is not up.
+`list` and `status` print JSON with `-json`. The exit codes are 0 for success, 1 for an error, 2 for wrong usage, 3 when a tunnel is not up, and 4 when `run` ended because starting it again would not help.
 
 ### States
 
 | State | Meaning |
 |---|---|
-| `up` | `ssh` is running and the proxy answers |
+| `up` | `ssh` is running and its proxy answers. Outside Linux, `(unconfirmed)` says that the port answers, but the system does not tell whether it belongs to `ssh`. |
 | `connecting` | `ssh` is running, but the proxy does not answer yet |
 | `not answering` | The tunnel was up, but the proxy stopped answering |
 | `retrying` | The connection was lost or failed. The next attempt follows after 1 second at first, and at most 1 minute. |
-| `failed` | Another attempt would not help: the server refused the key, the server's key changed, the local port is taken, or `ssh` rejects its configuration |
+| `failed` | Another attempt would not help: the server refused the key, the server's key changed, the local address cannot be used, or `ssh` rejects its configuration |
 | `stopped` | Not running |
+
+Two of these are temporary once the tunnel has been up: a refused login for 10 minutes, with 2 minutes between attempts, because a server that restarts may refuse logins for a while, and a local port that is taken.
 
 `up` does not say that the internet works beyond the server. It can take three minutes until `ssh` notices that a connection has silently died.
 
 ## Keys
 
 - **Your key:** `ssh` runs without a terminal, so it cannot ask for a passphrase. Load a key that has one into `ssh-agent`. Without `-key`, `ssh` chooses a key as usual.
-- **The server's key** is recorded in `~/.ssh/known_hosts` the first time you connect. If it is different later, the tunnel stops and explains what to do. Make the first connection from a network you trust, or connect once with plain `ssh` and compare the fingerprint.
+- **The server's key** is recorded in your `known_hosts` file the first time you connect. If it is different later, the tunnel stops and explains what to do. Make the first connection from a network you trust, or connect once with plain `ssh` and compare the fingerprint.
 
-Your `~/.ssh/config` applies as well, for example `ProxyJump`.
+Your `~/.ssh/config` applies as well, for example `ProxyJump`. Stricter settings, such as `StrictHostKeyChecking yes`, stay in force. The program always sets its own timeouts and log level, turns off connection sharing, and keeps `ssh` in the foreground. It is read when a tunnel starts, so restart the tunnel after changing it.
+
+With `ProxyJump`, `ssh` starts a second `ssh` for the jump host, which these settings do not reach. Connect to the jump host once with plain `ssh` first, so that its key is known.
 
 ## Local address
 
@@ -83,9 +87,9 @@ Everything is in `~/.autossh-proxy`, or in the directory named by `AUTOSSH_PROXY
 
 - **One supervisor process per tunnel.** `start` runs the same program again in the background, as `run`. The supervisor starts `ssh`, watches it and restarts it.
 - **Nothing depends on saved process IDs.** `status` and `stop` talk to the supervisor through a unix socket, so they cannot reach an unrelated process. A file lock, which the system releases when a process dies, prevents two supervisors for one profile.
-- **`up` is measured.** `ssh` opens the local port only after logging in. The supervisor then sends a SOCKS greeting and waits for the reply, because the system accepts connections even for a program that hangs. `status` repeats this check each time.
+- **`up` is measured.** `ssh` opens the local port only after logging in. The supervisor then sends a SOCKS greeting and waits for the reply, because the system accepts connections even for a program that hangs. On Linux, it also checks in `/proc` that the port belongs to its own `ssh`. `status` repeats this check each time.
 - **`ssh` never outlives its supervisor.** It is stopped with its whole process group. On Linux, the kernel also stops it if the supervisor is killed.
-- **Failures are recognised by the text `ssh` prints**, because its exit code is 255 for all of them. An unknown text counts as temporary, so the worst outcome is a needless attempt.
+- **Failures are recognised by the text `ssh` prints**, because its exit code is 255 for all of them. Text from the server's banner does not count, and an unknown text counts as temporary, so the worst outcome is a needless attempt.
 - **Ready for several servers.** Profiles hold a list, and `Supervisor.server` chooses the server for each attempt. The local address belongs to the profile, so it does not change with the server.
 
 Packages: `cli` (commands), `profile` (validation, storage, import), `tunnel` (supervisor, `ssh`, control socket), `osutil` (files, locks, processes). There are no dependencies outside the standard library.

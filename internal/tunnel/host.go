@@ -23,6 +23,9 @@ import (
 // ErrAlreadyRunning means that another process supervises the profile.
 var ErrAlreadyRunning = errors.New("the tunnel is already running")
 
+// ErrAlreadyStarting means that another process is starting the tunnel.
+var ErrAlreadyStarting = errors.New("the tunnel is already starting")
+
 // Runtime is the directory that holds the files of running tunnels: for each
 // profile a lock, a control socket, a log, and the reason of the last failure.
 type Runtime struct{ Dir string }
@@ -47,17 +50,30 @@ func (r Runtime) Prepare(name string) error {
 
 // Forget deletes the files of a profile that is not running.
 func (r Runtime) Forget(name string) {
-	for _, extension := range []string{".sock", ".log", ".log.1", ".failed", ".lock"} {
+	for _, extension := range []string{".sock", ".log", ".log.1", ".failed", ".lock", ".start"} {
 		os.Remove(r.file(name, extension))
 	}
 }
 
+// LockStart keeps other processes from starting the same tunnel. It returns
+// ErrAlreadyStarting if another process is doing so.
+func (r Runtime) LockStart(name string) (unlock func(), err error) {
+	unlock, err = osutil.Lock(r.file(name, ".start"), false)
+	if errors.Is(err, osutil.ErrLocked) {
+		return nil, ErrAlreadyStarting
+	}
+	return unlock, err
+}
+
 // AwaitExit waits for a supervisor that is about to end, so that its socket and
-// lock do not get in the way of the next one.
+// lock do not get in the way of the next one. It returns ErrAlreadyRunning if
+// the supervisor is not about to end.
 func (r Runtime) AwaitExit(name string) error {
 	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
-		if _, running, err := r.ask(name, requestStatus, time.Second); err != nil {
+		if status, running, err := r.ask(name, requestStatus, time.Second); err != nil {
 			return err
+		} else if running && status.Active() {
+			return ErrAlreadyRunning
 		} else if running {
 			continue
 		}

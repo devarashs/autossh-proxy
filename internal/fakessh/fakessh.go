@@ -27,8 +27,10 @@ const (
 	Deaf       = "deaf"        // Listens but never answers
 	Refused    = "refused"     // The server cannot be reached
 	Login      = "login"       // The server refuses the key
+	JumpLogin  = "jump-login"  // A jump host refuses the key
 	ChangedKey = "changed-key" // The server's key is not the recorded one
 	Stubborn   = "stubborn"    // Like Up, but ignores a request to stop
+	UnsavedKey = "unsaved-key" // Like Up, but the server's key cannot be recorded
 )
 
 // Main runs the fake and exits, if this process was started as ssh.
@@ -37,6 +39,18 @@ func Main() {
 		return
 	}
 	dir := os.Getenv(dirVariable)
+	if len(os.Args) > 1 && os.Args[1] == "-G" {
+		config, err := os.ReadFile(filepath.Join(dir, "config"))
+		if err != nil {
+			fmt.Fprint(os.Stderr, "command-line: line 0: Bad configuration option: x\r\n")
+			os.Exit(255)
+		}
+		if file, err := os.CreateTemp(dir, "settings-"); err == nil {
+			file.Close()
+		}
+		os.Stdout.Write(config)
+		os.Exit(0)
+	}
 	call := filepath.Join(dir, fmt.Sprintf("call-%020d-%d", time.Now().UnixNano(), os.Getpid()))
 	if err := os.WriteFile(call+".tmp", []byte(strings.Join(os.Args[1:], "\n")), 0o600); err != nil {
 		panic(err)
@@ -61,13 +75,19 @@ func Main() {
 		fail("ssh: connect to host vps.example.com port 22: Connection refused\r\n")
 	case Login:
 		fail("alice@vps.example.com: Permission denied (publickey).\r\n")
+	case JumpLogin:
+		fail("bob@jump: Permission denied (publickey).\r\nConnection closed by UNKNOWN port 65535\r\n")
 	case ChangedKey:
-		fail("@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\r\nHost key verification failed.\r\n")
+		fail("@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\r\n" +
+			"Offending ED25519 key in /home/alice/.ssh/known_hosts:7\r\n" +
+			"Host key for vps-alias has changed and you have requested strict checking.\r\nHost key verification failed.\r\n")
 	case Hang:
 		time.Sleep(time.Minute)
 		fail("")
 	case Stubborn:
 		ignoreTerminate()
+	case UnsavedKey:
+		fmt.Fprint(os.Stderr, "Failed to add the host to the list of known hosts (/x).\r\n")
 	}
 
 	address := os.Args[slices.Index(os.Args, "-D")+1]
@@ -146,8 +166,11 @@ func Install(t testing.TB) *Fake {
 		}
 	}
 	t.Setenv(dirVariable, fake.dir)
+	// With the race detector, every process sleeps for a second when it ends.
+	t.Setenv("GORACE", "atexit_sleep_ms=0")
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	fake.SetMode(Up)
+	fake.SetConfig("stricthostkeychecking ask\nuserknownhostsfile /home/alice/.ssh/known_hosts\nforkafterauthentication no\n")
 	return fake
 }
 
@@ -163,15 +186,36 @@ func (f *Fake) SetHostMode(host, mode string) {
 	f.write("mode-"+host, mode)
 }
 
-func (f *Fake) write(name, mode string) {
+// SetConfig sets what the fake prints for 'ssh -G', the settings in effect. An
+// empty text makes it fail, as for a configuration with mistakes.
+func (f *Fake) SetConfig(settings string) {
+	f.t.Helper()
+	if settings == "" {
+		os.Remove(filepath.Join(f.dir, "config"))
+		return
+	}
+	f.write("config", settings)
+}
+
+func (f *Fake) write(name, content string) {
 	f.t.Helper()
 	path := filepath.Join(f.dir, name)
-	if err := os.WriteFile(path+".tmp", []byte(mode), 0o600); err != nil {
+	if err := os.WriteFile(path+".tmp", []byte(content), 0o600); err != nil {
 		f.t.Fatal(err)
 	}
 	if err := os.Rename(path+".tmp", path); err != nil {
 		f.t.Fatal(err)
 	}
+}
+
+// SettingsRead is how often the settings were asked for with 'ssh -G'.
+func (f *Fake) SettingsRead() int {
+	f.t.Helper()
+	files, err := filepath.Glob(filepath.Join(f.dir, "settings-*"))
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return len(files)
 }
 
 // Call is one run of the fake.

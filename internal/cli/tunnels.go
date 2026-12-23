@@ -34,14 +34,19 @@ func (a *app) start(args []string) error {
 	}
 	a.warnAbout(p)
 
-	status, err := a.runtime.Status(p)
-	if err != nil {
+	if err := a.runtime.Prepare(p.Name); err != nil {
 		return err
 	}
 	exited := make(chan error, 1)
-	if isRunning(status) {
-		fmt.Fprintf(a.stdout, "%s is already running.\n", p.Name)
-	} else if err := a.spawn(p.Name, exited); err != nil {
+	unlock, err := a.runtime.LockStart(p.Name)
+	if err == nil {
+		defer unlock()
+		err = a.spawn(p.Name, exited)
+	}
+	switch {
+	case errors.Is(err, tunnel.ErrAlreadyRunning), errors.Is(err, tunnel.ErrAlreadyStarting):
+		fmt.Fprintf(a.stdout, "%s: %v.\n", p.Name, err)
+	case err != nil:
 		return err
 	}
 	return a.waitUntilUp(p, *wait, exited)
@@ -74,14 +79,14 @@ func (a *app) spawn(name string, exited chan<- error) error {
 	if err != nil {
 		return err
 	}
-	if err := a.runtime.Prepare(name); err != nil {
+	// Otherwise the old failure could be taken for the result of this start.
+	if err := a.runtime.ClearFailure(name); err != nil {
 		return err
 	}
-	// A run that has just failed may still be ending.
+	// A run that has just failed may still be ending, and save its failure.
 	if err := a.runtime.AwaitExit(name); err != nil {
 		return err
 	}
-	// Otherwise the old failure could be taken for the result of this start.
 	if err := a.runtime.ClearFailure(name); err != nil {
 		return err
 	}
@@ -121,6 +126,9 @@ func (a *app) waitUntilUp(p profile.Profile, wait time.Duration, exited <-chan e
 		switch {
 		case status.State == tunnel.StateUp:
 			fmt.Fprintf(a.stdout, "%s is up: SOCKS5 proxy on %s through %s\n", p.Name, status.Listen, status.Server)
+			if status.Unconfirmed {
+				a.warn("the port answers, but this system does not tell whether it belongs to ssh")
+			}
 			return nil
 		case status.State == tunnel.StateFailed:
 			return fmt.Errorf("%s failed: %s", p.Name, status.Detail)
@@ -210,7 +218,11 @@ func (a *app) printStatuses(statuses []tunnel.Status) error {
 		if s.Since != nil {
 			duration = time.Since(*s.Since).Truncate(time.Second).String()
 		}
-		fmt.Fprintf(table, "%s\t%s\t%s\t%d\t%s\t%s\n", s.Name, s.State, duration, s.Restarts, s.Listen, s.Server)
+		state := string(s.State)
+		if s.Unconfirmed {
+			state += " (unconfirmed)"
+		}
+		fmt.Fprintf(table, "%s\t%s\t%s\t%d\t%s\t%s\n", s.Name, state, duration, s.Restarts, s.Listen, s.Server)
 	}
 	if err := table.Flush(); err != nil {
 		return err
@@ -271,7 +283,10 @@ func (a *app) runForeground(args []string) error {
 		return err
 	}
 	p, err := a.store.Get(names[0])
-	if err != nil {
+	if errors.Is(err, profile.ErrNotFound) {
+		fmt.Fprintln(a.stderr, "error:", err)
+		return exitCode(exitPermanent)
+	} else if err != nil {
 		return err
 	}
 	ssh, err := exec.LookPath("ssh")
@@ -292,7 +307,7 @@ func (a *app) runForeground(args []string) error {
 	err = a.runtime.Host(ctx, p, ssh, filepath.Join(userHome, ".ssh", "known_hosts"), extra)
 	var permanent *tunnel.PermanentError
 	if errors.As(err, &permanent) {
-		return exitCode(exitError) // The log has the reason
+		return exitCode(exitPermanent) // The log has the reason
 	}
 	return err
 }

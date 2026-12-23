@@ -2,47 +2,56 @@ package tunnel
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
-	"os"
-	"path/filepath"
+	"os/exec"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 
+	"github.com/devarashs/autossh-proxy/internal/osutil"
 	"github.com/devarashs/autossh-proxy/internal/profile"
 )
 
-// sshArgs builds the ssh command line. The options come before anything in
-// the user's own ssh configuration, which still applies to the rest.
-//
-// With hasAlternative, ssh gives up on a silent server sooner, because another
-// server can take over.
-func sshArgs(listen string, server profile.Server, knownHosts string, hasAlternative bool) []string {
-	aliveInterval, connectTimeout := "60", "15"
+// sshOptions come before anything in the user's own ssh configuration, which
+// still applies to the rest.
+var sshOptions = []string{
+	// The failures below are recognised by messages of this level.
+	"LogLevel=INFO",
+	// Without this, ssh stays connected when it cannot open the port.
+	"ExitOnForwardFailure=yes",
+	// Nobody can answer a prompt.
+	"BatchMode=yes",
+	// A shared connection would live in another process, out of our control.
+	"ControlMaster=no",
+	"ControlPath=none",
+}
+
+// timingOptions decide how soon ssh gives up on a silent server. It asks the
+// server for a sign of life in intervals, and ends after three without one.
+// This is the health check of the path to the server. If another server can
+// take over, that should happen soon. Otherwise, waiting longer keeps open
+// connections alive through a short outage.
+func timingOptions(hasAlternative bool) []string {
 	if hasAlternative {
-		aliveInterval, connectTimeout = "10", "10"
+		return []string{"ServerAliveInterval=10", "ServerAliveCountMax=3", "ConnectTimeout=10"}
 	}
-	args := []string{
-		"-N", "-T",
-		"-D", listen,
-		"-p", strconv.Itoa(server.Port),
-		// Notice a dead connection after three intervals without a reply.
-		"-o", "ServerAliveInterval=" + aliveInterval,
-		"-o", "ServerAliveCountMax=3",
-		"-o", "ConnectTimeout=" + connectTimeout,
-		// Without this, ssh stays connected when it cannot open the port.
-		"-o", "ExitOnForwardFailure=yes",
-		// Record the key of a new server, and refuse a key that changed.
-		"-o", "StrictHostKeyChecking=accept-new",
-		"-o", `UserKnownHostsFile="` + strings.ReplaceAll(knownHosts, "%", "%%") + `"`,
-		// Nobody can answer a prompt.
-		"-o", "BatchMode=yes",
-		// A shared connection would live in another process, out of our control.
-		"-o", "ControlMaster=no",
-		"-o", "ControlPath=none",
+	return []string{"ServerAliveInterval=60", "ServerAliveCountMax=3", "ConnectTimeout=15"}
+}
+
+// sshArgs builds the ssh command line, except for settings that depend on
+// what the user configured. extra is for those.
+func sshArgs(listen string, server profile.Server, extra []string) []string {
+	args := []string{"-N", "-T", "-D", listen, "-p", strconv.Itoa(server.Port)}
+	for _, option := range slices.Concat(sshOptions, extra) {
+		args = append(args, "-o", option)
 	}
 	if server.Identity != "" {
 		args = append(args, "-i", server.Identity)
@@ -50,50 +59,101 @@ func sshArgs(listen string, server profile.Server, knownHosts string, hasAlterna
 	return append(args, server.User+"@"+server.Host)
 }
 
-// prepareKnownHosts makes sure that server keys can be recorded. If they
-// could not, ssh would connect anyway and never notice a changed key.
-func prepareKnownHosts(path string) error {
-	err := os.MkdirAll(filepath.Dir(path), 0o700)
+// configuredOptions asks ssh for the settings in effect for the server, and
+// returns the options that have to be added to them. An error means that ssh
+// does not accept its configuration.
+func configuredOptions(ctx context.Context, ssh, listen string, server profile.Server, knownHosts string) ([]string, error) {
+	cmd := exec.Command(ssh, append([]string{"-G"}, sshArgs(listen, server, nil)...)...)
+	var output, problems bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &output, &problems
+	cmd.WaitDelay = time.Second
+	osutil.ConfigureChild(cmd)
+	exited, err := startLocked(cmd)
 	if err == nil {
-		var file *os.File
-		if file, err = os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); err == nil {
-			err = file.Close()
+		select {
+		case err = <-exited:
+		case <-ctx.Done():
+			osutil.Kill(cmd) // With everything that a Match exec has started
+			<-exited
+			return nil, ctx.Err()
 		}
 	}
-	if err != nil {
-		return fmt.Errorf("cannot record server keys: %w", err)
+	if err != nil && problems.Len() > 0 {
+		return nil, errors.New("ssh does not accept its configuration: " + printable(problems.String()))
 	}
-	return nil
+	if err != nil {
+		return nil, fmt.Errorf("cannot read the ssh configuration: %w", err)
+	}
+	settings := map[string]string{}
+	for line := range strings.Lines(output.String()) {
+		name, value, _ := strings.Cut(strings.TrimSpace(line), " ")
+		settings[name] = value
+	}
+	return extraOptions(settings, knownHosts), nil
+}
+
+func extraOptions(settings map[string]string, knownHosts string) []string {
+	var options []string
+	// Record the key of a new server, and refuse a key that changed. A user
+	// who only accepts known servers keeps that setting.
+	if strict := settings["stricthostkeychecking"]; strict != "true" && strict != "yes" {
+		options = append(options, "StrictHostKeyChecking=accept-new")
+	}
+	// A changed key can only be noticed if ssh records keys, which it does in
+	// the first file. The other files stay, because their keys count as well.
+	discarded := func(file string) bool { return file == "/dev/null" || file == "none" }
+	files := strings.Fields(settings["userknownhostsfile"])
+	if len(files) == 0 || discarded(files[0]) {
+		option := `UserKnownHostsFile="` + strings.ReplaceAll(knownHosts, "%", "%%") + `"`
+		for _, file := range files {
+			if !discarded(file) {
+				option += ` "` + file + `"`
+			}
+		}
+		options = append(options, option)
+	}
+	// In the background, ssh would be out of our control. Versions before 8.7
+	// do not know this option, and refuse to start if it is given.
+	if _, known := settings["forkafterauthentication"]; known {
+		options = append(options, "ForkAfterAuthentication=no")
+	}
+	return options
 }
 
 // failureKind groups the reasons for which ssh ends.
 type failureKind int
 
 const (
-	failureOther      failureKind = iota // Worth another try
-	failurePort                          // The local port is taken
-	failureLogin                         // The server refused the key
-	failureChangedKey                    // The server's key is not the recorded one
-	failureServerKey                     // The server's key was refused for another reason
-	failureConfig                        // ssh does not accept its configuration
+	failureOther     failureKind = iota // Worth another try
+	failureListen                       // The local address cannot be used
+	failureLogin                        // The server refused the key
+	failureServerKey                    // The server's key was refused
+	failureConfig                       // ssh does not accept its configuration
 )
 
-// failureTexts are fixed messages of OpenSSH, which are never translated. The
-// first kind that is seen counts.
-var failureTexts = []struct {
-	text string
-	kind failureKind
-}{
-	{"REMOTE HOST IDENTIFICATION HAS CHANGED", failureChangedKey},
-	{"Host key verification failed", failureServerKey},
-	{"Permission denied (", failureLogin},
-	{"Too many authentication failures", failureLogin},
-	{"cannot listen to port", failurePort},
-	{"Could not request local forwarding", failurePort},
-	{"Bad configuration option", failureConfig},
-	{"Bad owner or permissions on", failureConfig},
-	{"unknown option --", failureConfig},
-}
+// These are fixed messages of OpenSSH, which are never translated. A server
+// can make ssh print other text, so they have to match as a whole line, or at
+// its start, and most of them count only as the last line.
+var (
+	loginRefused    = regexp.MustCompile(`^\S+@\S+: Permission denied \([a-z,-]*\)\.$`)
+	tooManyFailures = regexp.MustCompile(`^Received disconnect from \S+ port \d+:2: Too many authentication failures`)
+	keyChanged      = regexp.MustCompile(`^Host key for (\S+) has changed and you have requested strict checking\.$`)
+	offendingKey    = regexp.MustCompile(`^Offending \S+ key in (.+):\d+$`)
+	keyNotRecorded  = regexp.MustCompile(`^Failed to add the host to the list of known hosts`)
+	// ssh prints this for each connection of the user that a server cannot make.
+	// It says nothing about the tunnel, and does not belong in a log.
+	connectionFailed = regexp.MustCompile(`^channel \d+: open failed: `)
+	explanatoryLines = regexp.MustCompile(`^Load key |are too open\.$|^No \S+ host key is known for |^bind \[|^channel_setup_fwd_listener`)
+	// With a jump host, a second ssh makes the connection to it and prints why
+	// that failed. Then the first ssh prints these.
+	jumpEnded     = regexp.MustCompile(`^Connection (closed|reset) by UNKNOWN port 65535$`)
+	jumpFollowUps = regexp.MustCompile(`^kex_exchange_identification: |^Connection (closed|reset) by UNKNOWN port 65535$`)
+)
+
+const (
+	serverKeyRefused = "Host key verification failed."
+	listenFailed     = "Could not request local forwarding."
+)
 
 // sshOutput logs what ssh prints and works out why it ended.
 type sshOutput struct {
@@ -101,9 +161,18 @@ type sshOutput struct {
 
 	mu      sync.Mutex
 	partial []byte
-	kind    failureKind
+	sshMessages
+}
+
+// sshMessages is what sshOutput remembers.
+type sshMessages struct {
 	last    string // Last line printed
-	keyNote string // Why ssh could not use the private key
+	cause   string // Last line that does not merely follow from a failed jump
+	note    string // Last line that explains the one after it
+	tooMany bool
+	changed string // Name under which a changed key is recorded
+	keyFile string // File that has the recorded key
+	unsaved string // Set if the key of a new server could not be recorded
 }
 
 func (o *sshOutput) Write(data []byte) (int, error) {
@@ -125,63 +194,94 @@ func (o *sshOutput) Write(data []byte) (int, error) {
 	return len(data), nil
 }
 
-func (o *sshOutput) line(line string) {
-	// A server can send text for ssh to print. Keep it from steering the
-	// terminal that shows it later.
-	line = strings.TrimSpace(strings.Map(func(r rune) rune {
+// printable replaces control characters. A server can send text for ssh to
+// print, which must not steer the terminal that shows it later.
+func printable(text string) string {
+	return strings.TrimSpace(strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) {
 			return ' '
 		}
 		return r
-	}, line))
-	if line == "" {
+	}, text))
+}
+
+func (o *sshOutput) line(line string) {
+	line = printable(line)
+	if line == "" || connectionFailed.MatchString(line) {
 		return
 	}
 	o.log.Info("ssh: " + line)
 	o.last = line
-	if strings.HasPrefix(line, "Load key ") || strings.Contains(line, "are too open") {
-		o.keyNote = line
+	if !jumpFollowUps.MatchString(line) {
+		o.cause = line
 	}
-	for _, known := range failureTexts {
-		if o.kind == failureOther && strings.Contains(line, known.text) {
-			o.kind = known.kind
-		}
+	if explanatoryLines.MatchString(line) {
+		o.note = line
+	}
+	if tooManyFailures.MatchString(line) {
+		o.tooMany = true
+	}
+	if match := keyChanged.FindStringSubmatch(line); match != nil {
+		o.changed = match[1]
+	}
+	if match := offendingKey.FindStringSubmatch(line); match != nil {
+		o.keyFile = match[1]
+	}
+	if keyNotRecorded.MatchString(line) {
+		o.unsaved = line
 	}
 }
 
+// established forgets all messages so far. Once ssh has logged in, neither the
+// login nor the server's key can be why it ends.
+func (o *sshOutput) established() {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.sshMessages = sshMessages{}
+}
+
+// keyUnsaved returns ssh's message if it could not record a new server's key.
+func (o *sshOutput) keyUnsaved() string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.unsaved
+}
+
 // explain returns why ssh ended, as text for the user.
-func (o *sshOutput) explain(waitErr error, listen string, server profile.Server, knownHosts string) (failureKind, string) {
+func (o *sshOutput) explain(waitErr error, listen string) (failureKind, string) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if len(o.partial) > 0 {
 		o.line(string(o.partial))
 		o.partial = nil
 	}
-	switch o.kind {
-	case failureChangedKey:
-		name := server.Host
-		if server.Port != profile.DefaultSSHPort {
-			name = "[" + server.Host + "]:" + strconv.Itoa(server.Port)
+	withNote := func(text string) string {
+		if o.note != "" {
+			text += " (" + o.note + ")"
 		}
-		return o.kind, fmt.Sprintf("the key of server %s is not the one recorded in %s, so the connection was refused. "+
+		return text
+	}
+	last := o.last
+	if jumpEnded.MatchString(last) && o.cause != "" {
+		last = o.cause
+	}
+	switch {
+	case last == serverKeyRefused && o.changed != "":
+		return failureServerKey, fmt.Sprintf("the server's key is not the one recorded for %s in %s, so the connection was refused. "+
 			"Someone may be intercepting it, or the server was reinstalled. If you are sure that the key was changed, "+
-			"remove the old one with: ssh-keygen -f '%s' -R '%s'", name, knownHosts, knownHosts, name)
-	case failurePort:
-		return o.kind, "the local address " + listen + " is already in use"
-	case failureLogin:
-		text := "the server refused the login: " + o.last
-		if o.keyNote != "" {
-			text += " (" + o.keyNote + ")"
-		}
-		return o.kind, text
+			"remove the old one with: ssh-keygen -f '%s' -R '%s'", o.changed, o.keyFile, o.keyFile, o.changed)
+	case last == serverKeyRefused:
+		return failureServerKey, withNote("the server's key was refused: " + last)
+	case last == listenFailed:
+		return failureListen, withNote("ssh cannot listen on " + listen)
+	case o.tooMany, loginRefused.MatchString(last):
+		return failureLogin, withNote("the server refused the login: " + last)
+	case last != "":
+		return failureOther, last
+	case waitErr != nil:
+		return failureOther, "ssh ended: " + waitErr.Error()
 	}
-	if o.last != "" {
-		return o.kind, o.last
-	}
-	if waitErr != nil {
-		return o.kind, "ssh ended: " + waitErr.Error()
-	}
-	return o.kind, "ssh ended without a message"
+	return failureOther, "ssh ended without a message"
 }
 
 // probeAddress is where to reach a listener from this computer.
