@@ -205,6 +205,36 @@ func (p program) status() status {
 	return statuses[0]
 }
 
+// useSSHConfig puts an ssh on PATH that reads its configuration from the
+// temporary home directory. The settings are ones that the program must cope
+// with.
+func useSSHConfig(t *testing.T, home string) {
+	t.Helper()
+	ssh, err := exec.LookPath("ssh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := filepath.Join(home, "ssh_config")
+	content := "HostKeyAlias my-server\nUserKnownHostsFile " + filepath.Join(home, "known_hosts") + "\nLogLevel QUIET\n"
+	if output, err := exec.Command(ssh, "-G", "-F", "none", "x").Output(); err != nil {
+		t.Fatal(err)
+	} else if strings.Contains(string(output), "forkafterauthentication") {
+		content += "ForkAfterAuthentication yes\n"
+	}
+	if err := os.WriteFile(config, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(home, "bin")
+	if err := os.Mkdir(bin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	script := fmt.Sprintf("#!/bin/sh\nexec '%s' -F '%s' \"$@\"\n", ssh, config)
+	if err := os.WriteFile(filepath.Join(bin, "ssh"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+}
+
 func isRunning(pid int) bool { return syscall.Kill(pid, 0) == nil }
 
 func TestTunnel(t *testing.T) {
@@ -215,6 +245,7 @@ func TestTunnel(t *testing.T) {
 	t.Cleanup(func() { os.RemoveAll(home) })
 	p := program{t: t, binary: filepath.Join(home, "autossh-proxy"), home: home}
 	command(t, "go", "build", "-race", "-o", p.binary, "../cmd/autossh-proxy")
+	useSSHConfig(t, home)
 	for _, name := range []string{"host1", "host2", "client", "stranger"} {
 		command(t, "ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", filepath.Join(home, name))
 	}
@@ -259,8 +290,8 @@ func TestTunnel(t *testing.T) {
 	if err := fetch(); err != nil {
 		t.Fatalf("fetching through the proxy: %v", err)
 	}
-	known, err := os.ReadFile(filepath.Join(home, ".ssh", "known_hosts"))
-	if err != nil || !strings.Contains(string(known), "ssh-ed25519") {
+	known, err := os.ReadFile(filepath.Join(home, "known_hosts"))
+	if err != nil || !strings.HasPrefix(string(known), "my-server ssh-ed25519") {
 		t.Fatalf("the server's key was not recorded: %q, %v", known, err)
 	}
 
@@ -301,7 +332,7 @@ func TestTunnel(t *testing.T) {
 
 	// A key that changes while the tunnel runs ends it for good.
 	stopServer()
-	stopServer = startServer(t, serverAddress, filepath.Join(home, "host2"), filepath.Join(home, "client.pub"))
+	startServer(t, serverAddress, filepath.Join(home, "host2"), filepath.Join(home, "client.pub"))
 	n.cut(false)
 	eventually(t, "the changed key is refused", func() bool { return p.status().State == "failed" })
 	if s := p.status(); !strings.Contains(s.Detail, "ssh-keygen -f") {
@@ -310,13 +341,20 @@ func TestTunnel(t *testing.T) {
 	if fetch() == nil {
 		t.Error("the proxy works in spite of the changed key")
 	}
-	if output := p.want(1, "start", "home"); !strings.Contains(output, "is not the one recorded") {
+	output := p.want(1, "start", "home")
+	if !strings.Contains(output, "is not the one recorded") {
 		t.Errorf("start printed %q", output)
 	}
-	stopServer()
+	// The command in the message really removes the old key.
+	_, fix, found := strings.Cut(strings.TrimSpace(output), "remove the old one with: ")
+	if !found {
+		t.Fatalf("no command in %q", output)
+	}
+	command(t, "sh", "-c", fix)
+	p.want(0, "start", "home")
+	p.want(0, "stop", "home")
 
 	// A key that the server does not accept fails at once.
-	startServer(t, serverAddress, filepath.Join(home, "host1"), filepath.Join(home, "client.pub"))
 	p.want(0, "edit", "home", "-key", filepath.Join(home, "stranger"))
 	if output := p.want(1, "start", "home"); !strings.Contains(output, "refused the login") {
 		t.Errorf("start printed %q", output)

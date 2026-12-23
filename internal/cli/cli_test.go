@@ -128,8 +128,13 @@ func freeAddress(t *testing.T) string {
 	return listener.Addr().String()
 }
 
+var lastDialError error
+
 func canConnect(address string) bool {
 	conn, err := net.DialTimeout("tcp", address, time.Second)
+	if err != nil {
+		lastDialError = err
+	}
 	if err == nil {
 		conn.Close()
 	}
@@ -167,7 +172,11 @@ func TestUsage(t *testing.T) {
 		if command == "edit" {
 			args = append(args, "-port", "1")
 		}
-		b.want(exitError, args...)
+		if command == "run" {
+			b.want(exitPermanent, args...)
+		} else {
+			b.want(exitError, args...)
+		}
 		b.wantText(b.stderr, `no such profile: "nobody"`)
 	}
 }
@@ -225,7 +234,7 @@ func TestWarnings(t *testing.T) {
 	b := newBox(t)
 	b.want(exitOK, "add", "open", "-host", "vps", "-user", "alice", "-listen", "0.0.0.0:1080")
 	b.wantText(b.stderr, "warning: 0.0.0.0:1080 can be reached from other computers")
-	b.want(exitOK, "add", "local", "-host", "vps", "-user", "alice", "-listen", "1080")
+	b.want(exitOK, "add", "local", "-host", "vps", "-user", "alice", "-listen", "1081")
 	if b.stderr != "" {
 		t.Errorf("unexpected warning: %s", b.stderr)
 	}
@@ -235,6 +244,46 @@ func TestWarnings(t *testing.T) {
 		}
 		b.want(exitOK, "edit", "local", "-key", b.key)
 		b.wantText(b.stderr, "chmod 600")
+	}
+}
+
+func TestWarnsAboutASharedPort(t *testing.T) {
+	b := newBox(t)
+	b.want(exitOK, "add", "one", "-host", "vps", "-user", "alice")
+	b.want(exitOK, "add", "two", "-host", "vps", "-user", "alice")
+	b.wantText(b.stderr, "two uses the same local address as one")
+}
+
+// The names of two profiles are never taken for one another as numbers.
+func TestNamesAreComparedAsText(t *testing.T) {
+	b := newBox(t)
+	for _, name := range []string{"10", "010"} {
+		b.want(exitOK, "add", name, "-host", "vps", "-user", "alice", "-listen", freeAddress(t))
+		b.want(exitOK, "start", name)
+	}
+	b.want(exitOK, "stop", "010")
+	b.want(exitOK, "status", "10")
+	b.want(exitNotUp, "status", "010")
+}
+
+func TestRunTellsPermanentFailuresApart(t *testing.T) {
+	b := newBox(t)
+	b.want(exitPermanent, "run", "nobody")
+	b.addHome()
+	b.fake.SetMode(fakessh.Login)
+	b.want(exitPermanent, "run", "home")
+	b.wantText(b.stderr, "refused the login")
+	// Something that may be gone next time.
+	run := filepath.Join(b.home, ".autossh-proxy", "run")
+	if err := os.RemoveAll(run); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(run, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	b.want(exitError, "run", "home")
+	if err := os.Remove(run); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -319,7 +368,7 @@ func TestStartStopAndStatus(t *testing.T) {
 	b.want(exitOK, "start", "home")
 	b.wantText(b.stdout, "home is up: SOCKS5 proxy on "+listen)
 	if !canConnect(listen) {
-		t.Error("start returned before the proxy accepted connections")
+		t.Error("start returned before the proxy accepted connections:", lastDialError)
 	}
 	args := strings.Join(b.fake.Calls()[0].Args, "\n") + "\n"
 	for _, want := range []string{
@@ -365,7 +414,7 @@ func TestStartReportsFailures(t *testing.T) {
 
 	b.fake.SetMode(fakessh.ChangedKey)
 	b.want(exitError, "start", "home")
-	b.wantText(b.stderr, "-R '[vps.example.com]:2222'")
+	b.wantText(b.stderr, "-f '/home/alice/.ssh/known_hosts' -R 'vps-alias'")
 
 	b.fake.SetMode(fakessh.Up)
 	listener, err := net.Listen("tcp", listen)

@@ -22,6 +22,9 @@ const (
 	exitError = 1
 	exitUsage = 2
 	exitNotUp = 3 // The tunnel is not up, but nothing went wrong with the command
+	// exitPermanent is how 'run' ends if starting again would not help, so that
+	// a service manager can tell.
+	exitPermanent = 4
 )
 
 // homeVariable names the environment variable that moves all files of the
@@ -52,7 +55,8 @@ Other:
 'add' and 'edit' ask for values that are not given as flags when used in a
 terminal. Run 'autossh-proxy <command> -h' for the flags of a command.
 
-Exit codes: 0 success, 1 error, 2 wrong usage, 3 the tunnel is not up.
+Exit codes: 0 success, 1 error, 2 wrong usage, 3 the tunnel is not up,
+4 'run' ended because starting it again would not help.
 `
 
 // app is one run of the program.

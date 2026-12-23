@@ -50,6 +50,7 @@ var (
 	// system limits to about 100 bytes.
 	namePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$`)
 	hostPattern = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._-]*$`)
+	zonePattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,15}$`)
 )
 
 // Validate reports the first setting that cannot work.
@@ -90,6 +91,13 @@ func (s Server) Validate() error {
 	return nil
 }
 
+// isAddress accepts IP addresses. An IPv6 zone is the name of a network
+// interface, for which netip itself allows any characters.
+func isAddress(text string) bool {
+	addr, err := netip.ParseAddr(text)
+	return err == nil && (addr.Zone() == "" || zonePattern.MatchString(addr.Zone()))
+}
+
 func ValidateName(name string) error {
 	if !namePattern.MatchString(name) {
 		return fmt.Errorf("name %q must be 1 to 32 letters, digits, dots, dashes or underscores, and start with a letter or digit", name)
@@ -101,7 +109,7 @@ func ValidateHost(host string) error {
 	if host == "" {
 		return errors.New("host cannot be empty")
 	}
-	if _, err := netip.ParseAddr(host); err != nil && !hostPattern.MatchString(host) {
+	if !isAddress(host) && !hostPattern.MatchString(host) {
 		return fmt.Errorf("host %q is not a host name or IP address", host)
 	}
 	return nil
@@ -144,7 +152,7 @@ func ParseListen(text string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("local address %q: %w", text, err)
 	}
-	if _, err := netip.ParseAddr(host); err != nil && host != "localhost" {
+	if !isAddress(host) && host != "localhost" {
 		return "", fmt.Errorf("local address %q must start with an IP address or localhost", text)
 	}
 	return net.JoinHostPort(host, strconv.Itoa(number)), nil
@@ -158,6 +166,20 @@ func IsLoopback(listen string) bool {
 	}
 	addr, err := netip.ParseAddr(host)
 	return host == "localhost" || err == nil && addr.Unmap().IsLoopback()
+}
+
+// Overlaps reports whether two local addresses cannot be used at once.
+func Overlaps(a, b string) bool {
+	hostA, portA, errA := net.SplitHostPort(a)
+	hostB, portB, errB := net.SplitHostPort(b)
+	any := func(host string) bool { return host == "0.0.0.0" || host == "::" }
+	normal := func(host string) string {
+		if host == "localhost" {
+			return "127.0.0.1"
+		}
+		return host
+	}
+	return errA == nil && errB == nil && portA == portB && (any(hostA) || any(hostB) || normal(hostA) == normal(hostB))
 }
 
 // ExpandPath makes a key path absolute and replaces a leading ~ with the home

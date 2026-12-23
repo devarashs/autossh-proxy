@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"net/netip"
 	"reflect"
 	"strconv"
 	"strings"
@@ -77,7 +76,7 @@ func parseLegacyLine(line string) (title string, p Profile, err error) {
 		for h := t + 3; h+1 < len(fields); h++ {
 			host := join(t+2, h)
 			if strings.Contains(host, ":") {
-				if _, err := netip.ParseAddr(host); err != nil {
+				if !isAddress(host) {
 					continue
 				}
 			}

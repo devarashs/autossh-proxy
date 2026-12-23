@@ -9,9 +9,11 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net"
 	"os"
 	"os/exec"
 	"runtime"
+	"strconv"
 	"sync"
 	"time"
 
@@ -25,7 +27,7 @@ type State string
 const (
 	StateStopped    State = "stopped"
 	StateConnecting State = "connecting"
-	// StateUp means that ssh is running and the local port answers.
+	// StateUp means that ssh is running and answers on the local port.
 	StateUp State = "up"
 	// StateSilent means that ssh is running but its port stopped answering.
 	StateSilent State = "not answering"
@@ -45,6 +47,9 @@ type Status struct {
 	Since    *time.Time `json:"since,omitempty"`
 	SSHPID   int        `json:"ssh_pid,omitempty"`
 	Restarts int        `json:"restarts"`
+	// Unconfirmed is set for a tunnel that is up on a system where the program
+	// cannot tell whether the port belongs to ssh.
+	Unconfirmed bool `json:"unconfirmed,omitempty"`
 	// Detail is the most recent problem.
 	Detail string `json:"detail,omitempty"`
 }
@@ -64,12 +69,15 @@ const (
 type Supervisor struct {
 	Profile    profile.Profile
 	SSH        string // Path of the ssh program
-	KnownHosts string // File that records server keys
+	KnownHosts string // Records server keys if the user's configuration would discard them
 	Log        *slog.Logger
 
 	// The delay between attempts grows from MinDelay to MaxDelay. It starts
 	// over after a connection that lasted StableAfter.
 	MinDelay, MaxDelay, StableAfter time.Duration
+	// LoginGrace is how long after a working connection a refused login still
+	// counts as temporary. A server that restarts may refuse logins for a while.
+	LoginGrace time.Duration
 
 	mu     sync.Mutex
 	status Status
@@ -79,7 +87,7 @@ type Supervisor struct {
 func NewSupervisor(p profile.Profile, ssh, knownHosts string, log *slog.Logger) *Supervisor {
 	s := &Supervisor{
 		Profile: p, SSH: ssh, KnownHosts: knownHosts, Log: log,
-		MinDelay: time.Second, MaxDelay: time.Minute, StableAfter: time.Minute,
+		MinDelay: time.Second, MaxDelay: time.Minute, StableAfter: time.Minute, LoginGrace: 10 * time.Minute,
 	}
 	s.status = Status{Name: p.Name, Listen: p.Listen, Server: s.server().String()}
 	s.setState(StateConnecting, "")
@@ -94,10 +102,26 @@ func (s *Supervisor) Status() Status {
 	s.mu.Lock()
 	status := s.status
 	s.mu.Unlock()
-	if status.State == StateUp && !answers(probeAddress(status.Listen), probeTimeout) {
-		status.State = StateSilent
+	if status.State == StateUp {
+		works, confirmed := s.probe(status.SSHPID)
+		status.Unconfirmed = works && !confirmed
+		if !works {
+			status.State = StateSilent
+		}
 	}
 	return status
+}
+
+// probe reports whether the proxy answers and, where the system tells, belongs
+// to the ssh process. Otherwise the result is unconfirmed.
+func (s *Supervisor) probe(sshPID int) (works, confirmed bool) {
+	_, portText, _ := net.SplitHostPort(s.Profile.Listen)
+	port, _ := strconv.Atoi(portText)
+	owner := osutil.ListenerOwner(sshPID, port)
+	if owner == osutil.NotOwned || !answers(probeAddress(s.Profile.Listen), probeTimeout) {
+		return false, false
+	}
+	return true, owner == osutil.Owned
 }
 
 func (s *Supervisor) setState(state State, detail string) {
@@ -117,24 +141,27 @@ func (s *Supervisor) setSSH(pid int) {
 // *PermanentError when there is no point in trying again. In both cases ssh
 // has ended when Run returns.
 func (s *Supervisor) Run(ctx context.Context) error {
-	if err := prepareKnownHosts(s.KnownHosts); err != nil {
-		return s.fail(err.Error())
-	}
 	delays := backoff{min: s.MinDelay, max: s.MaxDelay}
-	hasBeenUp := false
+	var lastUp time.Time
 	for ctx.Err() == nil {
 		server := s.server()
 		upFor, kind, reason := s.attempt(ctx, server)
 		if ctx.Err() != nil {
 			break
 		}
-		hasBeenUp = hasBeenUp || upFor > 0
+		if upFor > 0 {
+			lastUp = time.Now()
+		}
 		switch kind {
-		case failureLogin, failureChangedKey, failureServerKey, failureConfig:
+		case failureServerKey, failureConfig:
 			return s.fail(reason)
-		case failurePort:
+		case failureLogin:
+			if lastUp.IsZero() || time.Since(lastUp) > s.LoginGrace {
+				return s.fail(reason)
+			}
+		case failureListen:
 			// After a drop, the port may still be on its way to being free.
-			if !hasBeenUp {
+			if lastUp.IsZero() {
 				return s.fail(reason)
 			}
 		}
@@ -169,13 +196,19 @@ func (s *Supervisor) fail(reason string) error {
 // tunnel was up, and why it ended.
 func (s *Supervisor) attempt(ctx context.Context, server profile.Server) (upFor time.Duration, kind failureKind, reason string) {
 	listen := s.Profile.Listen
-	// Otherwise the probe below could take another program for our tunnel.
-	if !portIsFree(listen) {
-		return 0, failurePort, "the local address " + listen + " is already in use"
+	if err := checkListen(listen); err != nil {
+		return 0, failureListen, err.Error()
+	}
+	extra, err := configuredOptions(ctx, s.SSH, listen, server, s.KnownHosts)
+	if errors.Is(err, context.DeadlineExceeded) {
+		return 0, failureOther, "ssh took too long to read its configuration"
+	}
+	if err != nil {
+		return 0, failureConfig, err.Error()
 	}
 
 	output := &sshOutput{log: s.Log}
-	cmd := exec.Command(s.SSH, sshArgs(listen, server, s.KnownHosts)...)
+	cmd := exec.Command(s.SSH, sshArgs(listen, server, extra)...)
 	cmd.Stderr = output
 	cmd.Env = append(os.Environ(), "LC_ALL=C") // Failures are recognised by their text
 	cmd.WaitDelay = 2 * time.Second            // A helper of ssh may keep stderr open
@@ -194,7 +227,7 @@ func (s *Supervisor) attempt(ctx context.Context, server profile.Server) (upFor 
 		if !upSince.IsZero() {
 			upFor = max(time.Since(upSince), 1)
 		}
-		kind, reason := output.explain(waitErr, listen, server, s.KnownHosts)
+		kind, reason := output.explain(waitErr, listen)
 		return upFor, kind, reason
 	}
 
@@ -208,11 +241,17 @@ func (s *Supervisor) attempt(ctx context.Context, server profile.Server) (upFor 
 		case err := <-exited:
 			return ended(err)
 		case <-ticker.C:
+			if message := output.keyUnsaved(); message != "" {
+				// A changed key would go unnoticed next time.
+				s.stop(cmd, exited)
+				return 0, failureServerKey, "the server's key cannot be recorded: " + message
+			}
 			// ssh opens the port only after it has logged in.
-			if !answers(probeAddress(listen), probeTimeout) {
+			if works, _ := s.probe(cmd.Process.Pid); !works {
 				continue
 			}
 			ticker.Stop()
+			output.established()
 			upSince = time.Now()
 			s.Log.Info("up", "server", server.String(), "listen", listen)
 			s.setState(StateUp, "")
