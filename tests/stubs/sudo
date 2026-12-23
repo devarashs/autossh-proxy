@@ -1,0 +1,4 @@
+#!/bin/bash
+# Runs the command without privileges. Only stubs are on PATH.
+echo "$1" >> "$STUB_DIR/calls/sudo"
+exec "$@"

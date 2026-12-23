@@ -328,7 +328,7 @@ func TestSSHOutputExplainsFailures(t *testing.T) {
 		{"channel 3: open failed: connect failed: Connection refused\r\n", failureOther, "ssh ended without a message"},
 		// A jump host's failure comes before a line about the lost connection.
 		{"Offending ED25519 key in /k:1\nHost key for jump has changed and you have requested strict checking.\nHost key verification failed.\r\nkex_exchange_identification: Connection closed by remote host\r\nConnection closed by UNKNOWN port 65535\r\n",
-			failureServerKey, "ssh-keygen -f '/k' -R 'jump'"},
+			failureServerKey, "its jump host does not match"},
 		{"bob@jump: Permission denied (publickey).\r\nConnection closed by UNKNOWN port 65535\r\n", failureLogin, "bob@jump: Permission denied"},
 		{"ssh: connect to host jump port 22: Connection refused\r\nConnection closed by UNKNOWN port 65535\r\n", failureOther, "jump port 22: Connection refused"},
 		{"Connection closed by UNKNOWN port 65535\r\n", failureOther, "Connection closed by UNKNOWN"},

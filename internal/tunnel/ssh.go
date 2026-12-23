@@ -143,6 +143,7 @@ var (
 	// ssh prints this for each connection of the user that a server cannot make.
 	// It says nothing about the tunnel, and does not belong in a log.
 	connectionFailed = regexp.MustCompile(`^channel \d+: open failed: `)
+	safeHostName     = regexp.MustCompile(`^[\]\[A-Za-z0-9._:%-]+$`)
 	explanatoryLines = regexp.MustCompile(`^Load key |are too open\.$|^No \S+ host key is known for |^bind \[|^channel_setup_fwd_listener`)
 	// With a jump host, a second ssh makes the connection to it and prints why
 	// that failed. Then the first ssh prints these.
@@ -194,11 +195,11 @@ func (o *sshOutput) Write(data []byte) (int, error) {
 	return len(data), nil
 }
 
-// printable replaces control characters. A server can send text for ssh to
-// print, which must not steer the terminal that shows it later.
+// printable replaces control characters and invisible ones. A server can send
+// text for ssh to print, which must not steer the terminal that shows it later.
 func printable(text string) string {
 	return strings.TrimSpace(strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) {
+		if !unicode.IsPrint(r) {
 			return ' '
 		}
 		return r
@@ -262,14 +263,26 @@ func (o *sshOutput) explain(waitErr error, listen string) (failureKind, string) 
 		return text
 	}
 	last := o.last
-	if jumpEnded.MatchString(last) && o.cause != "" {
+	viaJump := jumpEnded.MatchString(last) && o.cause != ""
+	if viaJump {
 		last = o.cause
 	}
 	switch {
 	case last == serverKeyRefused && o.changed != "":
-		return failureServerKey, fmt.Sprintf("the server's key is not the one recorded for %s in %s, so the connection was refused. "+
-			"Someone may be intercepting it, or the server was reinstalled. If you are sure that the key was changed, "+
-			"remove the old one with: ssh-keygen -f '%s' -R '%s'", o.changed, o.keyFile, o.keyFile, o.changed)
+		const warning = "so the connection was refused. Someone may be intercepting it, or the server was reinstalled."
+		// The user may copy the command into a shell. With a jump host, the lines
+		// before the last one can be text that the jump host chose.
+		if viaJump {
+			return failureServerKey, "the recorded key of the server or its jump host does not match, " + warning +
+				" Connect once with plain ssh to see which key it is"
+		}
+		if !safeHostName.MatchString(o.changed) {
+			return failureServerKey, "the server's key is not the one that was recorded, " + warning
+		}
+		file := "'" + strings.ReplaceAll(o.keyFile, "'", `'\''`) + "'"
+		return failureServerKey, fmt.Sprintf("the server's key is not the one recorded for %s in %s, %s "+
+			"If you are sure that the key was changed, remove the old one with: ssh-keygen -f %s -R '%s'",
+			o.changed, file, warning, file, o.changed)
 	case last == serverKeyRefused:
 		return failureServerKey, withNote("the server's key was refused: " + last)
 	case last == listenFailed:
