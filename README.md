@@ -1,5 +1,7 @@
 # SSH SOCKS Proxy Manager
 
+A Go version that also restarts tunnels and works in scripts is ready to try: see [docs/go.md](docs/go.md).
+
 ## Description
 
 This script is a simple and user-friendly tool to manage SSH SOCKS proxy connections. It simplifies the process of creating and maintaining secure tunnels, allowing you to bypass certain network restrictions or improve your connection quality by routing your traffic through a remote server. It was primarily tested on Ubuntu.
