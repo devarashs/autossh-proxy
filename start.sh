@@ -10,6 +10,8 @@ CONFIG_FILE="$CONFIG_DIR/proxies.conf" # Store proxy list here
 AUTOSSH_PIDS_FILE="$CONFIG_DIR/autossh_pids" # Store running autossh PIDs
 KNOWN_HOSTS_FILE="$HOME/.ssh/known_hosts" # Server keys are recorded here, as by plain ssh
 START_TIMEOUT="${AUTOSSH_PROXY_START_TIMEOUT:-20}" # Seconds to wait for a tunnel; keep it below autossh's 30 second gate time
+[[ "$START_TIMEOUT" =~ ^[0-9]+$ ]] || START_TIMEOUT=20
+START_TIMEOUT=$((10#$START_TIMEOUT)) # A leading zero does not mean octal
 
 # Create the directory for profiles and process IDs, private to the user
 ensure_config_dir() {
@@ -18,8 +20,12 @@ ensure_config_dir() {
 
 # Append a line to the profile list, creating it private to the user
 append_profile() {
-    ensure_config_dir && touch "$CONFIG_FILE" && chmod 600 "$CONFIG_FILE" &&
-        printf '%s\n' "$1" >> "$CONFIG_FILE"
+    ensure_config_dir && touch "$CONFIG_FILE" && chmod 600 "$CONFIG_FILE" || return 1
+    # A file edited by hand may lack the final newline
+    if [ -n "$(tail -c 1 "$CONFIG_FILE")" ]; then
+        echo >> "$CONFIG_FILE" || return 1
+    fi
+    printf '%s\n' "$1" >> "$CONFIG_FILE"
 }
 
 # Replace line number $1 of the profile list with $2
@@ -192,6 +198,21 @@ tunnel_port() {
     echo "${BASH_REMATCH[1]}"
 }
 
+# Check whether port $2 belongs to the tunnel with PID $1, which means to autossh
+# or its ssh. Returns 0 for yes, 1 for no, and 2 if the system does not tell.
+tunnel_owns_port() {
+    local address inode process file
+    printf -v address '0100007F:%04X' "$2" # 127.0.0.1 as in /proc/net/tcp
+    inode=$(ADDRESS="$address" awk '$2 == ENVIRON["ADDRESS"] && $4 == "0A" { print $10 }' /proc/net/tcp 2> /dev/null)
+    [ -n "$inode" ] && [ -r "/proc/$1/task/$1/children" ] || return 2
+    for process in "$1" $(cat "/proc/$1/task/$1/children" 2> /dev/null); do
+        for file in "/proc/$process/fd/"*; do
+            [ "$(readlink "$file")" = "socket:[$inode]" ] && return 0
+        done
+    done
+    return 1
+}
+
 # Remove tunnels that are no longer running from the PID file
 forget_stopped_tunnels() {
     [ -f "$AUTOSSH_PIDS_FILE" ] || return 0
@@ -206,11 +227,20 @@ forget_stopped_tunnels() {
 
 # Wait until the tunnel with PID $1 accepts connections. ssh opens the port only
 # after it has logged in, so this also shows that the server accepted the key.
+# Returns 2 if the port is open, but may belong to another program.
 wait_for_tunnel() {
     local deadline=$((SECONDS + START_TIMEOUT))
     while kill -0 "$1" 2> /dev/null; do
         if port_is_open "$port"; then
-            return 0
+            tunnel_owns_port "$1" "$port"
+            case $? in
+                0) return 0 ;;
+                2)
+                    # A tunnel that lost the port to another program ends soon
+                    sleep 1
+                    kill -0 "$1" 2> /dev/null && return 2
+                    ;;
+            esac
         fi
         if (( SECONDS >= deadline )); then
             echo "Error: The tunnel was not ready after $START_TIMEOUT seconds."
@@ -241,14 +271,23 @@ ensure_known_hosts() {
         [ -f "$KNOWN_HOSTS_FILE" ] && [ -w "$KNOWN_HOSTS_FILE" ]
 }
 
-# Explain a refused server key
+# Print the path of the file with the messages of ssh for the tunnel on port $1
+tunnel_log() {
+    echo "$CONFIG_DIR/autossh-$1.log"
+}
+
+# Explain a refused server key, if the log $1 has one. The server's name comes
+# from ssh, because the user's ssh configuration can give it another one.
 explain_changed_key() {
-    local server="$host"
-    [ "$ssh_port" = 22 ] || server="[$host]:$ssh_port"
-    echo "Error: The key of server '$server' is not the one recorded in '$KNOWN_HOSTS_FILE'. The connection was refused."
+    local server file
+    server=$(sed -n 's/^Host key for \(.*\) has changed and you have requested strict checking.*/\1/p' "$1" 2> /dev/null | tail -n 1)
+    file=$(sed -n 's/^Offending .* key in \(.*\):[0-9]*[^0-9]*$/\1/p' "$1" 2> /dev/null | tail -n 1)
+    [ -n "$server" ] || return 0
+    file="${file:-$KNOWN_HOSTS_FILE}"
+    echo "Error: The key of server '$server' is not the one recorded in '$file'. The connection was refused."
     echo "Someone may be intercepting the connection, or the server was reinstalled."
     echo "If you are sure that the server's key was changed, remove the old key and start the proxy again:"
-    echo "  ssh-keygen -f '$KNOWN_HOSTS_FILE' -R '$server'"
+    echo "  ssh-keygen -f '$file' -R '$server'"
 }
 
 # Function to start the autossh tunnel
@@ -269,9 +308,10 @@ start_autossh() {
         return 1
     fi
 
-    # Collects the messages of ssh, to show them together with the result
+    # Keeps the messages of ssh since the last start
     local log
-    ensure_config_dir && log=$(mktemp "$CONFIG_DIR/log.XXXXXX") || return 1
+    log=$(tunnel_log "$port")
+    ensure_config_dir && (umask 077 && : > "$log") || return 1
 
     echo "Starting autossh with SOCKS proxy on $SOCKS_BIND_ADDRESS:$port..."
     autossh -M 0 -N -D "$SOCKS_BIND_ADDRESS:$port" \
@@ -283,19 +323,18 @@ start_autossh() {
             -o "UserKnownHostsFile=\"$KNOWN_HOSTS_FILE\"" \
             -i "$key_path" "$user@$host" 2> "$log" &
     AUTOSSH_PID=$! # Capture the process ID of autossh
-    local ready=true
-    wait_for_tunnel "$AUTOSSH_PID" || ready=false
+    local result=0
+    wait_for_tunnel "$AUTOSSH_PID" || result=$?
     cat "$log"
-    if [ "$ready" = false ]; then
-        if [[ "$(< "$log")" == *"HOST IDENTIFICATION HAS CHANGED"* ]]; then
-            explain_changed_key
-        fi
-        rm -f "$log"
-        unset AUTOSSH_PID
-        return 1
-    fi
-    rm -f "$log"
-    echo "SOCKS proxy running on $SOCKS_BIND_ADDRESS:$port (PID: $AUTOSSH_PID)"
+    case $result in
+        0) echo "SOCKS proxy running on $SOCKS_BIND_ADDRESS:$port (PID: $AUTOSSH_PID)" ;;
+        2) echo "Port $port is in use, but cannot confirm that it is by this proxy (PID: $AUTOSSH_PID)." ;;
+        *)
+            explain_changed_key "$log"
+            unset AUTOSSH_PID
+            return 1
+            ;;
+    esac
     # Store the PID and title
     forget_stopped_tunnels
     echo "$AUTOSSH_PID:$title" >> "$AUTOSSH_PIDS_FILE" # Append PID and title
@@ -328,13 +367,22 @@ list_running_proxies() {
         return
     fi
     echo "Running Proxies:"
-    local pid title tunnel_port number=0
+    local pid title tunnel_port state number=0
     while IFS=':' read -r pid title; do
         number=$((number + 1))
+        state=" - not connected, autossh is trying again"
         if tunnel_port=$(tunnel_port "$pid") && port_is_open "$tunnel_port"; then
-            echo "$number - $title (PID: $pid)"
-        else
-            echo "$number - $title (PID: $pid) - not connected, autossh is trying again"
+            tunnel_owns_port "$pid" "$tunnel_port"
+            case $? in
+                0) state="" ;;
+                1) state=" - not connected, another program uses port $tunnel_port" ;;
+                2) state=" - port $tunnel_port is in use, but cannot confirm that it is by this proxy" ;;
+            esac
+        fi
+        echo "$number - $title (PID: $pid)$state"
+        if [[ "$state" == *"not connected"* ]]; then
+            echo "    Messages of ssh: $(tunnel_log "$tunnel_port")"
+            explain_changed_key "$(tunnel_log "$tunnel_port")"
         fi
     done < "$AUTOSSH_PIDS_FILE"
     echo ""
@@ -442,7 +490,7 @@ delete_proxy() {
         else
             echo "Proxy '$title' may not have stopped. It stays in the list of running proxies."
         fi
-    done < <(awk -F':' -v title="$title" '$2==title {print $1}' "$AUTOSSH_PIDS_FILE" 2> /dev/null)
+    done < <(TITLE="$title" awk -F':' '$2 "" == ENVIRON["TITLE"] "" {print $1}' "$AUTOSSH_PIDS_FILE" 2> /dev/null)
     forget_stopped_tunnels
     # Delete the line from the config file
     sed -i "$choice d" "$CONFIG_FILE"
