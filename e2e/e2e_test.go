@@ -22,6 +22,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -36,7 +37,12 @@ func command(t *testing.T, name string, args ...string) {
 
 func eventually(t *testing.T, what string, condition func() bool) {
 	t.Helper()
-	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+	within(t, 30*time.Second, what, condition)
+}
+
+func within(t *testing.T, limit time.Duration, what string, condition func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(limit); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
 		if condition() {
 			return
 		}
@@ -98,9 +104,10 @@ type network struct {
 	listener net.Listener
 	target   string
 
-	mu    sync.Mutex
-	down  bool
-	conns []net.Conn
+	mu      sync.Mutex
+	down    bool
+	stalled atomic.Bool
+	conns   []net.Conn
 }
 
 func startNetwork(t *testing.T, target string) *network {
@@ -138,11 +145,24 @@ func (n *network) connect(client net.Conn) {
 	n.conns = append(n.conns, client, server)
 	for _, pair := range [][2]net.Conn{{client, server}, {server, client}} {
 		go func() {
-			io.Copy(pair[0], pair[1])
+			io.Copy(lossy{pair[0], &n.stalled}, pair[1])
 			client.Close()
 			server.Close()
 		}()
 	}
+}
+
+// lossy loses everything written to it while the network is stalled.
+type lossy struct {
+	io.Writer
+	stalled *atomic.Bool
+}
+
+func (l lossy) Write(data []byte) (int, error) {
+	if l.stalled.Load() {
+		return len(data), nil
+	}
+	return l.Writer.Write(data)
 }
 
 // cut drops all connections. While the network is down, new ones fail too.
@@ -191,6 +211,7 @@ func (p program) want(code int, args ...string) string {
 
 type status struct {
 	State    string `json:"state"`
+	Server   string `json:"server"`
 	SSHPID   int    `json:"ssh_pid"`
 	Restarts int    `json:"restarts"`
 	Detail   string `json:"detail"`
@@ -211,14 +232,14 @@ func (p program) status() status {
 // useSSHConfig puts an ssh on PATH that reads its configuration from the
 // temporary home directory. The settings are ones that the program must cope
 // with.
-func useSSHConfig(t *testing.T, home string) {
+func useSSHConfig(t *testing.T, home, extra string) {
 	t.Helper()
 	ssh, err := exec.LookPath("ssh")
 	if err != nil {
 		t.Fatal(err)
 	}
 	config := filepath.Join(home, "ssh_config")
-	content := "HostKeyAlias my-server\nUserKnownHostsFile " + filepath.Join(home, "known_hosts") + "\nLogLevel QUIET\n"
+	content := extra + "UserKnownHostsFile " + filepath.Join(home, "known_hosts") + "\nLogLevel QUIET\n"
 	if output, err := exec.Command(ssh, "-G", "-F", "none", "x").Output(); err != nil {
 		t.Fatal(err)
 	} else if strings.Contains(string(output), "forkafterauthentication") {
@@ -240,7 +261,9 @@ func useSSHConfig(t *testing.T, home string) {
 
 func isRunning(pid int) bool { return syscall.Kill(pid, 0) == nil }
 
-func TestTunnel(t *testing.T) {
+// install builds the program, and makes keys for two servers and two clients.
+func install(t *testing.T, sshConfig string) program {
+	t.Helper()
 	home, err := os.MkdirTemp("", "e2e") // Short enough for a unix socket
 	if err != nil {
 		t.Fatal(err)
@@ -248,19 +271,19 @@ func TestTunnel(t *testing.T) {
 	t.Cleanup(func() { os.RemoveAll(home) })
 	p := program{t: t, binary: filepath.Join(home, "autossh-proxy"), home: home}
 	command(t, "go", "build", "-race", "-o", p.binary, "../cmd/autossh-proxy")
-	useSSHConfig(t, home)
+	useSSHConfig(t, home, sshConfig)
 	for _, name := range []string{"host1", "host2", "client", "stranger"} {
 		command(t, "ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", filepath.Join(home, name))
 	}
+	return p
+}
 
-	serverAddress := freeAddress(t)
-	stopServer := startServer(t, serverAddress, filepath.Join(home, "host1"), filepath.Join(home, "client.pub"))
-	n := startNetwork(t, serverAddress)
-
+// startWeb starts a web server and returns a function that fetches its page
+// through the proxy.
+func startWeb(t *testing.T, proxy string) (fetch func() error) {
 	web := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "hello") }))
 	t.Cleanup(web.Close)
-	proxy := freeAddress(t)
-	fetch := func() error {
+	return func() error {
 		transport := &http.Transport{Proxy: http.ProxyURL(&url.URL{Scheme: "socks5", Host: proxy}), DisableKeepAlives: true}
 		client := http.Client{Transport: transport, Timeout: 5 * time.Second}
 		response, err := client.Get(web.URL)
@@ -273,6 +296,18 @@ func TestTunnel(t *testing.T) {
 		}
 		return nil
 	}
+}
+
+func TestTunnel(t *testing.T) {
+	p := install(t, "HostKeyAlias my-server\n")
+	home := p.home
+
+	serverAddress := freeAddress(t)
+	stopServer := startServer(t, serverAddress, filepath.Join(home, "host1"), filepath.Join(home, "client.pub"))
+	n := startNetwork(t, serverAddress)
+
+	proxy := freeAddress(t)
+	fetch := startWeb(t, proxy)
 
 	// Start from a file of the older script.
 	me, err := user.Current()

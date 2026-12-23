@@ -340,6 +340,82 @@ func TestEditChangesOnlyTheGivenValues(t *testing.T) {
 	}
 }
 
+func TestServers(t *testing.T) {
+	b := newBox(t)
+	b.addHome()
+	b.want(exitUsage, "add-server", "home")
+	b.want(exitOK, "add-server", "home", "-host", "backup.example.com")
+	b.want(exitError, "add-server", "home", "-host", "backup.example.com")
+	b.wantText(b.stderr, "listed twice")
+	b.want(exitOK, "add-server", "home", "-host", "third.example.com", "-user", "bob", "-port", "22", "-key", "-")
+	servers := b.profiles()[0].Servers
+	if want := (profile.Server{Host: "backup.example.com", Port: 2222, User: "alice", Identity: b.key}); len(servers) != 3 || servers[1] != want {
+		t.Errorf("servers are %+v, want %+v second", servers, want)
+	}
+	if want := (profile.Server{Host: "third.example.com", Port: 22, User: "bob"}); servers[2] != want {
+		t.Errorf("the third server is %+v, want %+v", servers[2], want)
+	}
+
+	b.want(exitUsage, "edit", "home", "-server", "2")
+	b.want(exitUsage, "edit", "home", "-server", "4", "-user", "x")
+	b.want(exitOK, "edit", "home", "-server", "2", "-user", "carol")
+	b.want(exitOK, "list")
+	b.wantText(b.stdout, "carol@backup.example.com:2222")
+
+	b.want(exitUsage, "remove-server", "home", "0")
+	b.want(exitUsage, "remove-server", "home", "x")
+	b.want(exitOK, "remove-server", "home", "1")
+	b.want(exitOK, "remove-server", "home", "2")
+	if servers := b.profiles()[0].Servers; len(servers) != 1 || servers[0].User != "carol" {
+		t.Errorf("left with %+v", servers)
+	}
+	b.want(exitError, "remove-server", "home", "1")
+	b.wantText(b.stderr, "only server")
+}
+
+func TestCheckURL(t *testing.T) {
+	b := newBox(t)
+	b.addHome()
+	for _, address := range []string{"example.com", "ftp://example.com", "http://", "http://user:secret@example.com"} {
+		b.want(exitError, "edit", "home", "-check", address)
+	}
+	b.want(exitOK, "edit", "home", "-check", "https://example.com/")
+	if got := b.profiles()[0].CheckURL; got != "https://example.com/" {
+		t.Errorf("the check URL is %q", got)
+	}
+	b.want(exitOK, "edit", "home", "-check", "-")
+	if got := b.profiles()[0].CheckURL; got != "" {
+		t.Errorf("the check URL is still %q", got)
+	}
+}
+
+func TestStatusShowsTheServers(t *testing.T) {
+	b := newBox(t)
+	b.addHome()
+	b.want(exitOK, "add-server", "home", "-host", "backup.example.com")
+	b.fake.SetHostMode("vps.example.com", fakessh.Refused)
+	b.want(exitOK, "start", "home")
+	b.wantText(b.stdout, "through alice@backup.example.com:2222")
+	b.want(exitOK, "status", "home")
+	b.wantText(b.stdout, "1. alice@vps.example.com:2222: ")
+	b.wantText(b.stdout, "Connection refused")
+	b.wantText(b.stdout, "2. alice@backup.example.com:2222: active")
+}
+
+func TestSystemdUnit(t *testing.T) {
+	b := newBox(t)
+	b.want(exitOK, "systemd-unit")
+	b.wantText(b.stdout, " run %i\n")
+	b.wantText(b.stdout, "RestartPreventExitStatus=2 4\n")
+	if strings.Contains(b.stdout, homeVariable) {
+		t.Errorf("the unit sets the default directory:\n%s", b.stdout)
+	}
+	t.Setenv(homeVariable, filepath.Join(b.home, "100% mine"))
+	b.want(exitOK, "systemd-unit")
+	b.wantText(b.stdout, `Environment="`+homeVariable+`=`)
+	b.wantText(b.stdout, `100%% mine"`)
+}
+
 func TestListAndRemove(t *testing.T) {
 	b := newBox(t)
 	b.want(exitOK, "list")

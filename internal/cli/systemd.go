@@ -6,16 +6,16 @@ import (
 	"strings"
 )
 
-// unitTemplate is a systemd user unit for any profile. Exit code 1 means that
-// starting again would not help, so systemd restarts only after a crash.
-// KillMode=mixed lets the supervisor stop ssh by itself.
+// unitTemplate is a systemd user unit for any profile. Starting again does not
+// help after exit code 2 or 4. KillMode=mixed lets the supervisor stop ssh by
+// itself.
 const unitTemplate = `[Unit]
 Description=SSH SOCKS proxy %%i
 
 [Service]
 ExecStart=%s run %%i
 %sRestart=on-failure
-RestartPreventExitStatus=1
+RestartPreventExitStatus=2 4
 RestartSec=5
 KillMode=mixed
 TimeoutStopSec=20

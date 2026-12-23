@@ -28,6 +28,7 @@ Then set your browser to use the SOCKS5 proxy `127.0.0.1:1080`.
 | Command | Purpose |
 |---|---|
 | `add NAME`, `edit NAME` | Save or change a profile |
+| `add-server NAME`, `remove-server NAME NUMBER` | Change which servers a profile can use. `edit NAME -server NUMBER` changes one of them. |
 | `list` | Show all profiles |
 | `remove NAME` | Stop and delete a profile |
 | `import [FILE]` | Copy profiles from `start.sh`, by default from `~/.ssh_settings/proxies.conf`. The file is only read. |
@@ -36,6 +37,7 @@ Then set your browser to use the SOCKS5 proxy `127.0.0.1:1080`.
 | `status [NAME]` | Show the state of one tunnel or all of them |
 | `logs NAME` | Show the last 50 log lines (`-n`), or where the file is (`-path`) |
 | `run NAME` | Run in the foreground, for example under a service manager |
+| `systemd-unit` | Print a systemd user unit |
 
 ### In scripts
 
@@ -55,13 +57,60 @@ autossh-proxy status -json home
 | `up` | `ssh` is running and its proxy answers. Outside Linux, `(unconfirmed)` says that the port answers, but the system does not tell whether it belongs to `ssh`. |
 | `connecting` | `ssh` is running, but the proxy does not answer yet |
 | `not answering` | The tunnel was up, but the proxy stopped answering |
+| `unhealthy` | The tunnel is up, but the check page cannot be reached through it, and no better server is available |
 | `retrying` | The connection was lost or failed. The next attempt follows after 1 second at first, and at most 1 minute. |
 | `failed` | Another attempt would not help: the server refused the key, the server's key changed, the local address cannot be used, or `ssh` rejects its configuration |
 | `stopped` | Not running |
 
 Two of these are temporary once the tunnel has been up: a refused login for 10 minutes, with 2 minutes between attempts, because a server that restarts may refuse logins for a while, and a local port that is taken.
 
-`up` does not say that the internet works beyond the server. It can take three minutes until `ssh` notices that a connection has silently died.
+`up` does not say that the internet works beyond the server, unless you set a check page (see below). When a connection dies silently, it takes up to 40 seconds until this is noticed if the profile has several servers, and 4 minutes if it has one.
+
+## Several servers
+
+```bash
+autossh-proxy add home -host one.example.com -user alice
+autossh-proxy add-server home -host two.example.com
+```
+
+When a server fails, the next one takes over. The local address stays the same, so your programs need no change. Connections that are open at that moment are cut, and new ones fail for a few seconds.
+
+**When a server counts as failed:**
+
+- `ssh` ends, or cannot connect.
+- The tunnel is not up 30 seconds after starting `ssh`.
+- The server gives no sign of life for 30 seconds. `ssh` asks for one through the encrypted connection, so this tests the whole path to the server and contacts nobody else.
+- The local proxy stops answering.
+- Your check page cannot be reached, three times in a row.
+
+**Which server is next:** the first in the list that is not known to be failing. A server that fails is left alone for 1 second, and longer after each further failure, up to 1 minute. This keeps the tunnel from jumping back and forth. A server with a changed key or a refused login is not used again until you restart the tunnel.
+
+**There is no automatic return to the first server.** Every change cuts open connections, so a tunnel stays where it works. To go back, stop and start it.
+
+### Check page
+
+A server can be connected and still have no internet access. To notice this, name a web page that must be reachable through the tunnel:
+
+```bash
+autossh-proxy edit home -check https://example.com/
+```
+
+The page is fetched through the tunnel every 10 seconds, so its owner sees requests from your server. That is why there is no default. Choose a page of your own, or one whose owner does not mind. `-check -` turns it off.
+
+If the check fails on every server, the page itself is probably down. The tunnel then stays up as `unhealthy`, and tries the other servers again every 5 minutes.
+
+## Start with systemd
+
+```bash
+mkdir -p ~/.config/systemd/user
+autossh-proxy systemd-unit > ~/.config/systemd/user/autossh-proxy@.service
+systemctl --user daemon-reload
+systemctl --user enable --now autossh-proxy@home
+```
+
+The tunnel starts when you log in. To start it at boot, run `loginctl enable-linger`. systemd restarts it after a crash, but not after a failure that needs your attention. `autossh-proxy status`, `stop` and `logs` work as usual. Stop a tunnel that you started by hand before systemd starts it.
+
+A service may not see your `ssh-agent`. Use a key without a passphrase, or set `SSH_AUTH_SOCK` in the unit.
 
 ## Keys
 
@@ -80,7 +129,7 @@ The proxy listens on `127.0.0.1`, so only your computer can use it. You can choo
 
 Everything is in `~/.autossh-proxy`, or in the directory named by `AUTOSSH_PROXY_HOME`. Only you can read it.
 
-- `profiles.json`: the profiles. Each has a list of servers, of which only the first is used for now.
+- `profiles.json`: the profiles. Each has a list of servers and, if set, a check page.
 - `run/`: for each tunnel a log, a lock, a control socket, and the reason of the last failure.
 
 ## Design
@@ -90,7 +139,7 @@ Everything is in `~/.autossh-proxy`, or in the directory named by `AUTOSSH_PROXY
 - **`up` is measured.** `ssh` opens the local port only after logging in. The supervisor then sends a SOCKS greeting and waits for the reply, because the system accepts connections even for a program that hangs. On Linux, it also checks in `/proc` that the port belongs to its own `ssh`. `status` repeats this check each time.
 - **`ssh` never outlives its supervisor.** It is stopped with its whole process group. On Linux, the kernel also stops it if the supervisor is killed.
 - **Failures are recognised by the text `ssh` prints**, because its exit code is 255 for all of them. Text from the server's banner does not count, and an unknown text counts as temporary, so the worst outcome is a needless attempt.
-- **Ready for several servers.** Profiles hold a list, and `Supervisor.server` chooses the server for each attempt. The local address belongs to the profile, so it does not change with the server.
+- **Failover is part of the supervisor.** It keeps the delay and the last problem of each server, and chooses one for each attempt. The local address belongs to the profile, and only one `ssh` runs at a time. Standby servers are not contacted, so a problem with one shows only when it is needed.
 
 Packages: `cli` (commands), `profile` (validation, storage, import), `tunnel` (supervisor, `ssh`, control socket), `osutil` (files, locks, processes). There are no dependencies outside the standard library.
 
@@ -98,5 +147,5 @@ Packages: `cli` (commands), `profile` (validation, storage, import), `tunnel` (s
 
 ```bash
 go test -race ./...            # with a fake ssh
-go test -tags e2e -v ./e2e     # with a real sshd on this computer
+go test -tags e2e -v ./e2e     # with real sshd servers on this computer
 ```
