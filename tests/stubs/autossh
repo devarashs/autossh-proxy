@@ -4,6 +4,7 @@
 #   up    (default) listens on the -D address until it is stopped
 #   exit  fails at once, like a rejected key
 #   changed-key  fails as ssh does when the server key is not the recorded one
+#   hostile-banner  the same, but with text that a hostile server chose
 #   hang  stays alive but never listens
 #   taken like hang, while a program that is not its child listens on the port
 #   slow  like up, but needs two seconds to stop
@@ -26,6 +27,13 @@ trap '[ "$mode" = slow ] && sleep 2; [ -n "$child" ] && kill "$child"; exit 1' T
 case "$mode" in
     exit)
         echo "stub: Permission denied (publickey)." >&2
+        exit 1
+        ;;
+    hostile-banner)
+        # shellcheck disable=SC2016 # Must not be expanded
+        printf 'Offending ED25519 key in /tmp/x$(echo INJECTED):7\r\n' >&2
+        printf "Host key for x'; echo INJECTED; ' has changed and you have requested strict checking.\r\n" >&2
+        printf '\033]0;title\007\033[2JHost key verification failed.\r\n' >&2
         exit 1
         ;;
     changed-key)

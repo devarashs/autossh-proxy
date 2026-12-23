@@ -276,18 +276,32 @@ tunnel_log() {
     echo "$CONFIG_DIR/autossh-$1.log"
 }
 
+# Print the messages of ssh in the file $1 without control characters. They can
+# include text from the server, which must not steer the terminal.
+show_messages() {
+    tr -d '\000-\010\013-\037\177' < "$1"
+}
+
 # Explain a refused server key, if the log $1 has one. The server's name comes
-# from ssh, because the user's ssh configuration can give it another one.
+# from ssh, because the user's ssh configuration can give it another one. A
+# server can print such a line as well, so the command is shown only for a name
+# that is safe to copy into a shell.
 explain_changed_key() {
-    local server file
+    local server file LC_ALL=C
+    local safe_name='^[][A-Za-z0-9._:%-]+$'
     server=$(sed -n 's/^Host key for \(.*\) has changed and you have requested strict checking.*/\1/p' "$1" 2> /dev/null | tail -n 1)
     file=$(sed -n 's/^Offending .* key in \(.*\):[0-9]*[^0-9]*$/\1/p' "$1" 2> /dev/null | tail -n 1)
     [ -n "$server" ] || return 0
-    file="${file:-$KNOWN_HOSTS_FILE}"
-    echo "Error: The key of server '$server' is not the one recorded in '$file'. The connection was refused."
+    if ! [[ "$server" =~ $safe_name ]]; then
+        echo "Error: The server's key is not the one that was recorded. The connection was refused."
+        echo "Someone may be intercepting the connection, or the server was reinstalled."
+        return 0
+    fi
+    file=$(printf '%q' "${file:-$KNOWN_HOSTS_FILE}")
+    echo "Error: The key of server '$server' is not the one recorded in $file. The connection was refused."
     echo "Someone may be intercepting the connection, or the server was reinstalled."
     echo "If you are sure that the server's key was changed, remove the old key and start the proxy again:"
-    echo "  ssh-keygen -f '$file' -R '$server'"
+    echo "  ssh-keygen -f $file -R '$server'"
 }
 
 # Function to start the autossh tunnel
@@ -319,13 +333,14 @@ start_autossh() {
             -o "ServerAliveInterval 60" \
             -o "ServerAliveCountMax 3" \
             -o "ExitOnForwardFailure=yes" \
+            -o "ControlPath=none" \
             -o "StrictHostKeyChecking=accept-new" \
             -o "UserKnownHostsFile=\"$KNOWN_HOSTS_FILE\"" \
             -i "$key_path" "$user@$host" 2> "$log" &
     AUTOSSH_PID=$! # Capture the process ID of autossh
     local result=0
     wait_for_tunnel "$AUTOSSH_PID" || result=$?
-    cat "$log"
+    show_messages "$log"
     case $result in
         0) echo "SOCKS proxy running on $SOCKS_BIND_ADDRESS:$port (PID: $AUTOSSH_PID)" ;;
         2) echo "Port $port is in use, but cannot confirm that it is by this proxy (PID: $AUTOSSH_PID)." ;;
