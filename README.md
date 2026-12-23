@@ -75,3 +75,7 @@ Proxy configurations are saved in `$HOME/.ssh_settings/proxies.conf`. This file 
 ## Support
 
 This script is provided as-is. While I've done my best to make it user-friendly and robust, I cannot provide extensive support. If you encounter problems, please double-check your configuration and ensure you have all the necessary dependencies installed.
+
+## Development
+
+Run the tests with `tests/run.sh`. They use stand-ins for `autossh`, `ssh`, `sudo` and the package managers, and a temporary home directory, so they do not touch your system. CI also runs `shellcheck start.sh tests/run.sh tests/stubs/*`.

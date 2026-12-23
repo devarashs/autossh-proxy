@@ -1,1 +1,5 @@
 * text=auto
+
+# Bash refuses scripts with CRLF line endings, also on a Windows checkout.
+*.sh text eol=lf
+tests/stubs/* text eol=lf
