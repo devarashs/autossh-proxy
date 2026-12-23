@@ -61,12 +61,11 @@ The script requires the following dependencies:
 - `autossh`: For creating and maintaining the SSH tunnel.
 - `net-tools`: For network utilities (e.g., `netstat`).
 - `sed`: For text manipulation.
-- `stat`: For retrieving file status.
-- `ps`: For listing processes
+- `coreutils`: For checking key file permissions (`stat`).
+- `procps` (`procps-ng` on Fedora and Arch): For finding and stopping processes (`ps`, `pkill`).
 - `grep`: For searching within files
-- `pkill`: For killing processes by name
 
-The script includes a function to automatically install these dependencies if they are not already installed.
+The script includes a function to automatically install these dependencies if they are not already installed. It supports `apt-get`, `yum` and `pacman`. On RHEL and similar systems, enable the EPEL repository first, because it provides `autossh`.
 
 ## Configuration
 

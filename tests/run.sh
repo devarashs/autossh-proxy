@@ -476,19 +476,51 @@ test_install_without_package_manager_fails() {
     assert_output "Failed to install dependencies."
 }
 
-test_install_uses_apt_with_sudo() {
+test_install_with_apt() {
     install_stub package-manager apt-get
     run 6 0
-    assert_call apt-get update
     assert_call sudo apt-get
-    grep -q '^install -y autossh ' "$STUB_DIR/calls/apt-get" || fail "autossh was not requested"
+    assert_call apt-get "update"
+    assert_call apt-get "install -y autossh net-tools sed coreutils grep procps"
+    assert_output "Dependencies installed successfully."
+    refute_output "Failed to install dependencies."
 }
 
-test_known_bug_3_failed_install_is_reported_as_success() {
-    install_stub package-manager apt-get
+test_install_with_yum() {
+    install_stub package-manager yum
     run 6 0
-    assert_output "unable to locate package stat"
+    assert_call sudo yum
+    assert_call yum "install -y autossh net-tools sed coreutils grep procps-ng"
     assert_output "Dependencies installed successfully."
+}
+
+test_install_with_pacman() {
+    install_stub package-manager pacman
+    run 6 0
+    assert_call sudo pacman
+    assert_call pacman "-S --needed --noconfirm autossh net-tools sed coreutils grep procps-ng"
+    assert_output "Dependencies installed successfully."
+}
+
+test_install_reports_failure() {
+    local manager
+    for manager in apt-get yum pacman; do
+        install_stub package-manager "$manager"
+        touch "$STUB_DIR/install_fails"
+        run 6 0
+        assert_output "Failed to install dependencies."
+        refute_output "Dependencies installed successfully."
+        rm "$BIN/$manager"
+    done
+}
+
+test_install_reports_missing_autossh() {
+    install_stub package-manager apt-get
+    rm "$BIN/autossh"
+    run 6 0
+    assert_output "Error: autossh is still not available after the installation."
+    assert_output "Failed to install dependencies."
+    refute_output "Dependencies installed successfully."
 }
 
 # --- Runner ----------------------------------------------------------------
