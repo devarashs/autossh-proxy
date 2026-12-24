@@ -602,8 +602,9 @@ func (s *Supervisor) try(ctx context.Context, c *candidate) *failure {
 	listen := listener.Addr().String()
 	listener.Close()
 
-	// Forwards from the user's configuration may be in use by the running
-	// tunnel. That is no problem here.
+	// ssh also opens the forwards from the user's configuration.
+	// ClearAllForwardings would prevent that, but it removes our own -D as
+	// well. Some may be in use by the running tunnel, which is no problem here.
 	run, problem := s.launch(ctx, c, listen, "ExitOnForwardFailure=no")
 	if problem != nil {
 		return problem

@@ -17,23 +17,29 @@ import (
 
 // Trust connects to a server once, so that ssh records its key. With a
 // terminal, ssh shows the fingerprint of a new key and asks whether to accept
-// it. What ssh prints goes to messages.
-func Trust(ctx context.Context, ssh, knownHosts string, server profile.Server, terminal *os.File, messages io.Writer) error {
+// it. Without one, a new key is accepted, and unconfirmed is its fingerprint,
+// even if the login fails after that.
+// What ssh prints goes to messages.
+func Trust(ctx context.Context, ssh, knownHosts string, server profile.Server, terminal *os.File, messages io.Writer) (unconfirmed string, err error) {
 	configCtx, cancel := context.WithTimeout(ctx, configTimeout)
 	defer cancel()
 	options, err := configuredOptions(configCtx, ssh, profile.DefaultListen, server, knownHosts)
 	if err != nil {
-		return err
+		return "", err
 	}
+	level := "LogLevel=INFO"
 	if terminal == nil {
+		// For a new key, ssh prints the fingerprint only at this level.
+		level = "LogLevel=DEBUG1"
 		options = append(options, "BatchMode=yes")
 	} else if i := slices.Index(options, acceptNewKey); i >= 0 {
 		options[i] = "StrictHostKeyChecking=ask"
 	}
 	args := []string{"-T", "-p", strconv.Itoa(server.Port)}
 	for _, option := range slices.Concat([]string{
-		"LogLevel=INFO", "ConnectTimeout=15", "ServerAliveInterval=10", "ServerAliveCountMax=3",
+		level, "ConnectTimeout=15", "ServerAliveInterval=10", "ServerAliveCountMax=3",
 		"ControlMaster=no", "ControlPath=none", "ClearAllForwardings=yes",
+		"RemoteCommand=none", // It cannot be combined with a command
 	}, options) {
 		args = append(args, "-o", option)
 	}
@@ -53,13 +59,16 @@ func Trust(ctx context.Context, ssh, knownHosts string, server profile.Server, t
 	}
 	err = cmd.Run()
 	if message := output.keyUnsaved(); message != "" {
-		return fmt.Errorf("%w: %s", errKeyUnsaved, message)
+		return "", fmt.Errorf("%w: %s", errKeyUnsaved, message)
+	}
+	if terminal == nil {
+		unconfirmed = output.unconfirmedKey()
 	}
 	// Any other code comes from the server, which may not allow commands.
 	var exit *exec.ExitError
 	if err == nil || errors.As(err, &exit) && exit.ExitCode() > 0 && exit.ExitCode() != 255 {
-		return nil
+		return unconfirmed, nil
 	}
 	_, reason := output.explain(err)
-	return errors.New(reason)
+	return unconfirmed, errors.New(reason)
 }

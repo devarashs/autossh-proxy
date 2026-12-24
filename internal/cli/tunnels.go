@@ -350,7 +350,11 @@ func (a *app) trust(args []string) error {
 	failed := 0
 	for _, server := range p.Servers {
 		fmt.Fprintf(a.stdout, "Connecting to %s\n", server)
-		if err := tunnel.Trust(ctx, ssh, filepath.Join(userHome, ".ssh", "known_hosts"), server, terminal, a.stderr); err != nil {
+		unconfirmed, err := tunnel.Trust(ctx, ssh, filepath.Join(userHome, ".ssh", "known_hosts"), server, terminal, a.stderr)
+		if unconfirmed != "" {
+			a.warn("the key of %s was new, and was recorded without being confirmed. Compare its fingerprint with the one from your hosting provider: %s", server, unconfirmed)
+		}
+		if err != nil {
 			failed++
 			fmt.Fprintf(a.stderr, "error: %s: %v\n", server, err)
 			continue

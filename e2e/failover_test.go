@@ -86,7 +86,7 @@ func TestFailover(t *testing.T) {
 }
 
 func TestUnknownServerAfterAChangedKey(t *testing.T) {
-	p := install(t, "")
+	p := install(t, "RemoteCommand exit 1\n") // Must not get in the way
 	proxy := freeAddress(t)
 	fetch := startWeb(t, proxy)
 	first, _ := startTwoServers(t, p, proxy)
@@ -109,6 +109,13 @@ func TestUnknownServerAfterAChangedKey(t *testing.T) {
 
 	// Now the user records the key of the second server.
 	output = p.want(1, "trust", "home")
+	fingerprint, err := exec.Command("ssh-keygen", "-lf", filepath.Join(p.home, "host2.pub")).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := strings.Fields(string(fingerprint))[1]; !strings.Contains(output, "without being confirmed") || !strings.Contains(output, "provider: "+want+"\n") {
+		t.Errorf("the fingerprint %s is missing from: %s", want, output)
+	}
 	if !strings.Contains(output, "1 of 2 servers") {
 		t.Errorf("trust printed: %s", output)
 	}

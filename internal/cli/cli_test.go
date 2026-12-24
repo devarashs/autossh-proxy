@@ -415,6 +415,17 @@ func TestTrust(t *testing.T) {
 		}
 	}
 
+	if strings.Contains(b.stderr, "without being confirmed") || !slices.Contains(b.fake.Calls()[0].Args, "RemoteCommand=none") {
+		t.Errorf("trust printed %q, and ssh got %q", b.stderr, b.fake.Calls()[0].Args)
+	}
+	b.fake.SetHostMode("backup.example.com", fakessh.NewKey)
+	b.want(exitOK, "trust", "home")
+	b.wantText(b.stderr, "the key of alice@backup.example.com:2222 was new, and was recorded without being confirmed")
+	b.wantText(b.stderr, "provider: SHA256:abc+/1\n")
+	if strings.Contains(b.stderr, "debug1") {
+		t.Errorf("trust shows debug output: %s", b.stderr)
+	}
+
 	b.fake.SetHostMode("backup.example.com", fakessh.ChangedKey)
 	b.want(exitError, "trust", "home")
 	b.wantText(b.stderr, "alice@backup.example.com:2222: the server's key is not the one recorded")

@@ -14,6 +14,23 @@ go install github.com/devarashs/autossh-proxy/cmd/autossh-proxy@latest
 
 Linux is the supported system. The program also compiles for macOS, but is not tested there. The one known difference is that `ssh` keeps running on macOS if the supervisor is killed with `kill -9`. Windows is not supported.
 
+## Moving from start.sh
+
+1. Stop the running tunnels in `start.sh` (menu item 3), because both would need the same port.
+2. Copy your profiles. This only reads the old file:
+   ```bash
+   autossh-proxy import
+   autossh-proxy list
+   ```
+   Names with spaces or other special characters change, and the output says how.
+3. On a network that you trust, record the server's key: `autossh-proxy trust home`. Keys that `start.sh` or `ssh` have already recorded are used as they are.
+4. Start the tunnel: `autossh-proxy start home`.
+5. If you want it to start by itself, see [Start with systemd](#start-with-systemd).
+
+A key with a passphrase must be in `ssh-agent`, because the program never asks for it.
+
+**To go back**, run `autossh-proxy stop home` and use `start.sh` again. If you set up the systemd unit, first run `systemctl --user disable --now autossh-proxy@home`. `start.sh` still has its own profiles in `~/.ssh_settings`. Changes made in one program do not appear in the other.
+
 ## Use
 
 ```bash
@@ -77,7 +94,7 @@ autossh-proxy trust home
 
 When a server fails, the next one takes over. The local address stays the same, so your programs need no change. Connections that are open at that moment are cut, and new ones fail for a few seconds.
 
-Run `trust` on a network that you trust. It connects to every server once and records its key. In a terminal, `ssh` shows each new fingerprint and asks whether to accept it. Compare it with the one from your hosting provider.
+Run `trust` on a network that you trust. It connects to every server once and records its key. In a terminal, `ssh` shows each new fingerprint and asks whether to accept it. Compare it with the one from your hosting provider. Without a terminal, new keys are recorded without being confirmed, and their fingerprints are printed for you to compare.
 
 **When a server counts as failed:**
 
@@ -103,7 +120,7 @@ autossh-proxy edit home -check https://example.com/
 
 The page is fetched through the tunnel every 10 seconds, so its owner sees requests from your server. That is why there is no default. Choose a page of your own, or one whose owner does not mind. `-check -` turns it off.
 
-When the check fails, the program tests the other servers next to the running tunnel. It changes to another server only if the page can be reached through that one. If not, the page itself is probably down: the tunnel stays up as `unhealthy`, no connection is cut, and the next test follows after 5 minutes.
+When the check fails, the program tests the other servers next to the running tunnel. It changes to another server only if the page can be reached through that one. If not, the page itself is probably down: the tunnel stays up as `unhealthy`, no connection is cut, and the next test follows after 5 minutes. During a test, `ssh` also opens the forwards that your `~/.ssh/config` has for that server, for a few seconds.
 
 ## Start with systemd
 

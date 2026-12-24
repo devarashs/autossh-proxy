@@ -153,6 +153,8 @@ var (
 	keyChanged      = regexp.MustCompile(`^Host key for (\S+) has changed and you have requested strict checking\.$`)
 	offendingKey    = regexp.MustCompile(`^Offending \S+ key in (.+):\d+$`)
 	unknownKey      = regexp.MustCompile(`^No \S+ host key is known for `)
+	keyAdded        = regexp.MustCompile(`^Warning: Permanently added `)
+	fingerprint     = regexp.MustCompile(`^debug1: Server host key: \S+ (SHA256:[A-Za-z0-9+/=]+)$`)
 	keyNotRecorded  = regexp.MustCompile(`^Failed to add the host to the list of known hosts`)
 	// ssh prints this for each connection of the user that a server cannot make.
 	// It says nothing about the tunnel, and does not belong in a log.
@@ -189,6 +191,8 @@ type sshMessages struct {
 	changed string // Name under which a changed key is recorded
 	keyFile string // File that has the recorded key
 	unsaved string // Set if the key of a new server could not be recorded
+	print   string // Fingerprint of the server's key
+	added   bool   // The key was new and has been recorded
 }
 
 func (o *sshOutput) Write(data []byte) (int, error) {
@@ -226,9 +230,21 @@ func (o *sshOutput) line(line string) {
 	if line == "" || connectionFailed.MatchString(line) {
 		return
 	}
+	if strings.HasPrefix(line, "debug1: ") {
+		if match := fingerprint.FindStringSubmatch(line); match != nil {
+			if o.print != "" && o.print != match[1] {
+				match[1] = ambiguous
+			}
+			o.print = match[1]
+		}
+		return
+	}
 	o.log.Info("ssh: " + line)
 	if o.echo != nil {
 		fmt.Fprintln(o.echo, line)
+	}
+	if keyAdded.MatchString(line) {
+		o.added = true
 	}
 	o.last = line
 	if !jumpFollowUps.MatchString(line) {
@@ -257,6 +273,23 @@ func (o *sshOutput) established() {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.sshMessages = sshMessages{}
+}
+
+// ambiguous stands in for a fingerprint if there is none, or more than one. A
+// jump host can print a line that looks like ssh's own.
+const ambiguous = "unknown, see 'ssh-keygen -l'"
+
+// unconfirmedKey returns the fingerprint of a key that ssh has just recorded.
+func (o *sshOutput) unconfirmedKey() string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if !o.added {
+		return ""
+	}
+	if o.print == "" {
+		return ambiguous
+	}
+	return o.print
 }
 
 // keyUnsaved returns ssh's message if it could not record a new server's key.
