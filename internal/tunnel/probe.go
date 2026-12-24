@@ -73,15 +73,15 @@ func checkPage(ctx context.Context, address, checkURL string) error {
 	}
 	response, err := client.Do(request)
 	if err != nil {
-		var urlErr *url.Error
-		if errors.As(err, &urlErr) {
-			err = urlErr.Err
+		// The error can quote what the other side sent, so it is not shown.
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
-		return fmt.Errorf("cannot reach %s through the tunnel: %w", checkURL, err)
+		return fmt.Errorf("cannot reach %s through the tunnel", checkURL)
 	}
 	response.Body.Close()
 	if response.StatusCode >= 500 {
-		return fmt.Errorf("%s answers with %s", checkURL, response.Status)
+		return fmt.Errorf("%s answers with HTTP status %d", checkURL, response.StatusCode)
 	}
 	return nil
 }

@@ -91,7 +91,6 @@ func TestSSHArguments(t *testing.T) {
 	got := sshArgs("127.0.0.1:1080", server, []string{"X=1"})
 	want := []string{
 		"-N", "-T", "-D", "127.0.0.1:1080", "-p", "2222", "-o", "LogLevel=INFO",
-		"-o", "ExitOnForwardFailure=yes",
 		"-o", "BatchMode=yes", "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "X=1",
 		"-i", "/keys/my key", "alice@vps.example.com",
 	}
@@ -319,10 +318,10 @@ func TestSSHOutputExplainsFailures(t *testing.T) {
 		{"ssh: Could not resolve hostname vps: Name or service not known", failureOther, "Could not resolve hostname"},
 		{"Permissions 0644 for '/k' are too open.\nLoad key \"/k\": bad permissions\n" + denied, failureLogin, "bad permissions"},
 		{"Received disconnect from 192.0.2.1 port 22:2: Too many authentication failures\nDisconnected from 192.0.2.1 port 22\n", failureLogin, "refused the login"},
-		{"bind [127.0.0.1]:1080: Address already in use\nchannel_setup_fwd_listener_tcpip: cannot listen to port: 1080\nCould not request local forwarding.\n", failureListen, "cannot listen on"},
+		{"bind [127.0.0.1]:1080: Address already in use\nchannel_setup_fwd_listener_tcpip: cannot listen to port: 1080\nCould not request local forwarding.\n", failureForward, "Address already in use"},
 		{"Offending ECDSA key in /my files/known:12\nHost key for [alias]:2222 has changed and you have requested strict checking.\nHost key verification failed.\n",
 			failureServerKey, "ssh-keygen -f '/my files/known' -R '[alias]:2222'"},
-		{"No ED25519 host key is known for vps and you have requested strict checking.\nHost key verification failed.\n", failureServerKey, "No ED25519 host key is known"},
+		{"No ED25519 host key is known for vps and you have requested strict checking.\nHost key verification failed.\n", failureUnknownKey, "No ED25519 host key is known"},
 		{"banner \x1b[2J\x07end\n", failureOther, "banner  [2J end"},
 		{"", failureOther, "ssh ended without a message"},
 		{"channel 3: open failed: connect failed: Connection refused\r\n", failureOther, "ssh ended without a message"},
@@ -343,7 +342,7 @@ func TestSSHOutputExplainsFailures(t *testing.T) {
 		for _, b := range []byte(test.output) { // Output can arrive in any pieces
 			o.Write([]byte{b})
 		}
-		kind, reason := o.explain(nil, "127.0.0.1:1080")
+		kind, reason := o.explain(nil)
 		if kind != test.kind || !strings.Contains(reason, test.reason) {
 			t.Errorf("output %q: got kind %d, %q; want kind %d, %q", test.output, kind, reason, test.kind, test.reason)
 		}
@@ -353,7 +352,7 @@ func TestSSHOutputExplainsFailures(t *testing.T) {
 	o := &sshOutput{log: slog.New(slog.DiscardHandler)}
 	io.WriteString(o, denied)
 	o.established()
-	if kind, reason := o.explain(nil, ""); kind != failureOther {
+	if kind, reason := o.explain(nil); kind != failureOther {
 		t.Errorf("a drop after the login gives kind %d, %q", kind, reason)
 	}
 }

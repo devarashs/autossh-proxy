@@ -42,6 +42,7 @@ Profiles:
   remove NAME    stop and delete a profile
   add-server NAME          add a server that takes over when the others fail
   remove-server NAME N     remove server number N
+  trust NAME     connect to each server once and record its key
   import [FILE]  copy profiles from a proxies.conf file
 
 Tunnels:
@@ -65,6 +66,7 @@ Exit codes: 0 success, 1 error, 2 wrong usage, 3 the tunnel is not up,
 // app is one run of the program.
 type app struct {
 	stdin       *bufio.Reader
+	terminal    *os.File // Input, if interactive
 	interactive bool
 	stdout      io.Writer
 	stderr      io.Writer
@@ -85,7 +87,7 @@ func (e usageError) Error() string { return e.message }
 
 // Run executes one command and returns the exit code.
 func Run(args []string, stdin *os.File, stdout, stderr io.Writer) int {
-	a := &app{stdin: bufio.NewReader(stdin), interactive: isTerminal(stdin), stdout: stdout, stderr: stderr}
+	a := &app{stdin: bufio.NewReader(stdin), terminal: stdin, interactive: isTerminal(stdin), stdout: stdout, stderr: stderr}
 	err := a.run(args)
 
 	var code exitCode
@@ -120,7 +122,7 @@ func (a *app) run(args []string) error {
 
 	commands := map[string]func([]string) error{
 		"add": a.add, "edit": a.edit, "list": a.list, "remove": a.remove, "import": a.importLegacy,
-		"add-server": a.addServer, "remove-server": a.removeServer, "systemd-unit": a.systemdUnit,
+		"add-server": a.addServer, "remove-server": a.removeServer, "systemd-unit": a.systemdUnit, "trust": a.trust,
 		"start": a.start, "stop": a.stop, "status": a.status, "logs": a.logs, "run": a.runForeground,
 	}
 	command, ok := commands[name]

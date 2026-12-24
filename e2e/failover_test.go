@@ -85,6 +85,42 @@ func TestFailover(t *testing.T) {
 	}
 }
 
+func TestUnknownServerAfterAChangedKey(t *testing.T) {
+	p := install(t, "")
+	proxy := freeAddress(t)
+	fetch := startWeb(t, proxy)
+	first, _ := startTwoServers(t, p, proxy)
+	p.want(0, "start", "home")
+	p.want(0, "stop", "home")
+
+	// Another server answers in place of the first one. The second server has
+	// never been used, so its key is not known.
+	other := freeAddress(t)
+	startServer(t, other, filepath.Join(p.home, "stranger"), filepath.Join(p.home, "client.pub"))
+	first.mu.Lock()
+	first.target = other
+	first.mu.Unlock()
+	output := p.want(1, "start", "home")
+	for _, text := range []string{"is not the one recorded", "is not known yet", "autossh-proxy trust home"} {
+		if !strings.Contains(output, text) {
+			t.Errorf("%q is missing from: %s", text, output)
+		}
+	}
+
+	// Now the user records the key of the second server.
+	output = p.want(1, "trust", "home")
+	if !strings.Contains(output, "1 of 2 servers") {
+		t.Errorf("trust printed: %s", output)
+	}
+	output = p.want(0, "start", "home")
+	if !strings.Contains(output, "is not used: the server's key is not the one recorded") {
+		t.Errorf("start printed: %s", output)
+	}
+	if err := fetch(); err != nil {
+		t.Error(err)
+	}
+}
+
 // TestSystemdUnit needs a user manager, so it has to be asked for.
 func TestSystemdUnit(t *testing.T) {
 	if os.Getenv("E2E_SYSTEMD") == "" {
@@ -140,6 +176,16 @@ func TestSystemdUnit(t *testing.T) {
 	if s := p.status(); s.State != "stopped" {
 		t.Errorf("status after stopping is %+v", s)
 	}
+
+	// systemd leaves a tunnel alone that was started by hand.
+	p.want(0, "start", "home")
+	command(t, "systemctl", "--user", "start", unit)
+	eventually(t, "the unit gives way", func() bool { return property("ActiveState") == "failed" })
+	time.Sleep(7 * time.Second) // Longer than RestartSec
+	if state := property("ActiveState"); state != "failed" || !isUp() {
+		t.Errorf("the unit is %s, and the tunnel is %+v", state, p.status())
+	}
+	p.want(0, "stop", "home")
 
 	// Starting again would not help when all servers refuse the key.
 	for _, number := range []int{1, 2} {

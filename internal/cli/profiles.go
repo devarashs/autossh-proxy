@@ -316,7 +316,11 @@ func (a *app) addServer(args []string) error {
 	if err := a.fill(&p, len(p.Servers)-1, serverFields, given, !hasHost); err != nil {
 		return err
 	}
-	return a.replace(p)
+	if err := a.replace(p); err != nil {
+		return err
+	}
+	fmt.Fprintf(a.stdout, "On a network that you trust, record the keys of all servers with: autossh-proxy trust %s\n", name)
+	return nil
 }
 
 func (a *app) removeServer(args []string) error {

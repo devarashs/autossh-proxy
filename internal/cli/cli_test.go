@@ -402,6 +402,46 @@ func TestStatusShowsTheServers(t *testing.T) {
 	b.wantText(b.stdout, "2. alice@backup.example.com:2222: active")
 }
 
+func TestTrust(t *testing.T) {
+	b := newBox(t)
+	b.addHome()
+	b.want(exitOK, "add-server", "home", "-host", "backup.example.com")
+	b.wantText(b.stdout, "autossh-proxy trust home")
+	b.want(exitOK, "trust", "home")
+	b.wantText(b.stdout, "alice@backup.example.com:2222: connected, and its key is recorded")
+	for _, call := range b.fake.Calls() {
+		if !slices.Contains(call.Args, "BatchMode=yes") || !slices.Contains(call.Args, "StrictHostKeyChecking=accept-new") || call.Args[len(call.Args)-1] != "true" {
+			t.Errorf("ssh got %q", call.Args)
+		}
+	}
+
+	b.fake.SetHostMode("backup.example.com", fakessh.ChangedKey)
+	b.want(exitError, "trust", "home")
+	b.wantText(b.stderr, "alice@backup.example.com:2222: the server's key is not the one recorded")
+	b.wantText(b.stderr, "1 of 2 servers")
+}
+
+func TestStartWarnsAboutAServerThatIsNotUsed(t *testing.T) {
+	b := newBox(t)
+	b.addHome()
+	b.want(exitOK, "add-server", "home", "-host", "backup.example.com")
+	b.fake.SetHostMode("vps.example.com", fakessh.ChangedKey)
+	b.want(exitOK, "start", "home")
+	b.wantText(b.stderr, "warning: alice@vps.example.com:2222 is not used: the server's key is not the one recorded")
+}
+
+// systemd must not try again and again next to a tunnel started by hand.
+func TestRunNextToARunningTunnel(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("locking is not supported on Windows")
+	}
+	b := newBox(t)
+	b.addHome()
+	b.want(exitOK, "start", "home")
+	b.want(exitPermanent, "run", "home")
+	b.wantText(b.stderr, "stop it first with: autossh-proxy stop home")
+}
+
 func TestSystemdUnit(t *testing.T) {
 	b := newBox(t)
 	b.want(exitOK, "systemd-unit")

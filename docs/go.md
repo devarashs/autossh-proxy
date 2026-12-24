@@ -29,6 +29,7 @@ Then set your browser to use the SOCKS5 proxy `127.0.0.1:1080`.
 |---|---|
 | `add NAME`, `edit NAME` | Save or change a profile |
 | `add-server NAME`, `remove-server NAME NUMBER` | Change which servers a profile can use. `edit NAME -server NUMBER` changes one of them. |
+| `trust NAME` | Connect to each server once and record its key |
 | `list` | Show all profiles |
 | `remove NAME` | Stop and delete a profile |
 | `import [FILE]` | Copy profiles from `start.sh`, by default from `~/.ssh_settings/proxies.conf`. The file is only read. |
@@ -48,7 +49,7 @@ autossh-proxy add home -host vps.example.com -user alice -port 22 -key ~/.ssh/id
 autossh-proxy status -json home
 ```
 
-`list` and `status` print JSON with `-json`. The exit codes are 0 for success, 1 for an error, 2 for wrong usage, 3 when a tunnel is not up, and 4 when `run` ended because starting it again would not help.
+`list` and `status` print JSON with `-json`. The exit codes are 0 for success, 1 for an error, 2 for wrong usage, 3 when a tunnel is not up, and 4 when `run` ended because starting it again would not help or the tunnel is already running.
 
 ### States
 
@@ -71,9 +72,12 @@ Two of these are temporary once the tunnel has been up: a refused login for 10 m
 ```bash
 autossh-proxy add home -host one.example.com -user alice
 autossh-proxy add-server home -host two.example.com
+autossh-proxy trust home
 ```
 
 When a server fails, the next one takes over. The local address stays the same, so your programs need no change. Connections that are open at that moment are cut, and new ones fail for a few seconds.
+
+Run `trust` on a network that you trust. It connects to every server once and records its key. In a terminal, `ssh` shows each new fingerprint and asks whether to accept it. Compare it with the one from your hosting provider.
 
 **When a server counts as failed:**
 
@@ -81,9 +85,11 @@ When a server fails, the next one takes over. The local address stays the same, 
 - The tunnel is not up 30 seconds after starting `ssh`.
 - The server gives no sign of life for 30 seconds. `ssh` asks for one through the encrypted connection, so this tests the whole path to the server and contacts nobody else.
 - The local proxy stops answering.
-- Your check page cannot be reached, three times in a row.
+- Your check page cannot be reached three times in a row, but can be reached through another server.
 
 **Which server is next:** the first in the list that is not known to be failing. A server that fails is left alone for 1 second, and longer after each further failure, up to 1 minute. This keeps the tunnel from jumping back and forth. A server with a changed key or a refused login is not used again until you restart the tunnel.
+
+**After a changed key, new keys are refused.** Someone may be intercepting connections at that moment, so only servers whose key is already recorded take over. This is why `trust` is worth running when you set up a profile.
 
 **There is no automatic return to the first server.** Every change cuts open connections, so a tunnel stays where it works. To go back, stop and start it.
 
@@ -97,7 +103,7 @@ autossh-proxy edit home -check https://example.com/
 
 The page is fetched through the tunnel every 10 seconds, so its owner sees requests from your server. That is why there is no default. Choose a page of your own, or one whose owner does not mind. `-check -` turns it off.
 
-If the check fails on every server, the page itself is probably down. The tunnel then stays up as `unhealthy`, and tries the other servers again every 5 minutes.
+When the check fails, the program tests the other servers next to the running tunnel. It changes to another server only if the page can be reached through that one. If not, the page itself is probably down: the tunnel stays up as `unhealthy`, no connection is cut, and the next test follows after 5 minutes.
 
 ## Start with systemd
 
@@ -108,7 +114,7 @@ systemctl --user daemon-reload
 systemctl --user enable --now autossh-proxy@home
 ```
 
-The tunnel starts when you log in. To start it at boot, run `loginctl enable-linger`. systemd restarts it after a crash, but not after a failure that needs your attention. `autossh-proxy status`, `stop` and `logs` work as usual. Stop a tunnel that you started by hand before systemd starts it.
+The tunnel starts when you log in. To start it at boot, run `loginctl enable-linger`. systemd restarts it after a crash, but not after a failure that needs your attention. `autossh-proxy status`, `stop` and `logs` work as usual. If a tunnel was already started by hand, the unit fails and leaves it alone. To hand it over, run `autossh-proxy stop home` and then `systemctl --user start autossh-proxy@home`.
 
 A service may not see your `ssh-agent`. Use a key without a passphrase, or set `SSH_AUTH_SOCK` in the unit.
 
@@ -139,7 +145,7 @@ Everything is in `~/.autossh-proxy`, or in the directory named by `AUTOSSH_PROXY
 - **`up` is measured.** `ssh` opens the local port only after logging in. The supervisor then sends a SOCKS greeting and waits for the reply, because the system accepts connections even for a program that hangs. On Linux, it also checks in `/proc` that the port belongs to its own `ssh`. `status` repeats this check each time.
 - **`ssh` never outlives its supervisor.** It is stopped with its whole process group. On Linux, the kernel also stops it if the supervisor is killed.
 - **Failures are recognised by the text `ssh` prints**, because its exit code is 255 for all of them. Text from the server's banner does not count, and an unknown text counts as temporary, so the worst outcome is a needless attempt.
-- **Failover is part of the supervisor.** It keeps the delay and the last problem of each server, and chooses one for each attempt. The local address belongs to the profile, and only one `ssh` runs at a time. Standby servers are not contacted, so a problem with one shows only when it is needed.
+- **Failover is part of the supervisor.** It keeps the delay and the last problem of each server, and chooses one for each attempt. The local address belongs to the profile, and only one `ssh` runs at a time. Standby servers are not contacted while the current one is healthy, so a problem with one shows only when it is needed. A key that was refused on one server makes all others need a recorded key.
 
 Packages: `cli` (commands), `profile` (validation, storage, import), `tunnel` (supervisor, `ssh`, control socket), `osutil` (files, locks, processes). There are no dependencies outside the standard library.
 

@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -113,11 +114,14 @@ type Supervisor struct {
 	StartTimeout time.Duration
 	// CheckInterval is the time between health checks.
 	CheckInterval time.Duration
-	// RecheckAfter is how long to stay on an unhealthy server, when the check
-	// failed on all others as well, before trying those again.
+	// RecheckAfter is the time between searches for a better server while the
+	// check page cannot be reached.
 	RecheckAfter time.Duration
 
-	servers []*candidate // Used only by Run
+	// These are used only by Run and what it calls.
+	servers       []*candidate
+	next          *candidate // A server that was found to be better
+	knownKeysOnly bool       // Do not accept the key of a new server
 
 	mu     sync.Mutex
 	status Status
@@ -126,13 +130,12 @@ type Supervisor struct {
 // candidate is what the supervisor knows about one server.
 type candidate struct {
 	profile.Server
-	options     []string // Extra ssh options, read once per start
-	delays      backoff
-	lastUp      time.Time
-	retryAt     time.Time // Not to be tried before this moment
-	problem     string
-	blocked     bool // Trying again would not help
-	checkFailed bool // The check URL failed here since it last worked anywhere
+	options []string // Extra ssh options, read once per start
+	delays  backoff
+	lastUp  time.Time
+	retryAt time.Time // Not to be tried before this moment
+	problem string
+	blocked bool // Trying again would not help
 }
 
 // NewSupervisor returns a Supervisor with the default timing.
@@ -156,7 +159,7 @@ func (s *Supervisor) Status() Status {
 	status := s.status
 	s.mu.Unlock()
 	if status.State == StateUp {
-		works, confirmed := s.probe(status.SSHPID, probeTimeout)
+		works, confirmed := probe(status.Listen, status.SSHPID, probeTimeout)
 		status.Unconfirmed = works && !confirmed
 		if !works {
 			status.State = StateSilent
@@ -167,11 +170,11 @@ func (s *Supervisor) Status() Status {
 
 // probe reports whether the proxy answers and, where the system tells, belongs
 // to the ssh process. Otherwise the result is unconfirmed.
-func (s *Supervisor) probe(sshPID int, timeout time.Duration) (works, confirmed bool) {
-	_, portText, _ := net.SplitHostPort(s.Profile.Listen)
+func probe(listen string, sshPID int, timeout time.Duration) (works, confirmed bool) {
+	_, portText, _ := net.SplitHostPort(listen)
 	port, _ := strconv.Atoi(portText)
 	owner := osutil.ListenerOwner(sshPID, port)
-	if owner == osutil.NotOwned || !answers(probeAddress(s.Profile.Listen), timeout) {
+	if owner == osutil.NotOwned || !answers(probeAddress(listen), timeout) {
 		return false, false
 	}
 	return true, owner == osutil.Owned
@@ -244,19 +247,11 @@ func (s *Supervisor) Run(ctx context.Context) error {
 		s.setState(StateConnecting, reason)
 		s.publish(c)
 
-		var upFor time.Duration
-		var kind failureKind
-		upFor, kind, reason = s.attempt(ctx, c)
-		if ctx.Err() != nil {
-			break
-		}
-		s.Log.Warn("connection lost", "server", c.String(), "reason", reason)
-		if upFor > 0 {
-			hasBeenUp, c.lastUp = true, time.Now()
-		}
-		if kind == failureListen {
-			// This is not the server's fault. After a drop, the port may
-			// still be on its way to being free.
+		// Otherwise another program could be taken for our tunnel. This is not
+		// the server's fault. After a drop, the port may still be on its way to
+		// being free.
+		if err := checkListen(s.Profile.Listen); err != nil {
+			reason = err.Error()
 			if !hasBeenUp {
 				return s.fail(reason)
 			}
@@ -265,24 +260,61 @@ func (s *Supervisor) Run(ctx context.Context) error {
 			continue
 		}
 		portDelays.reset()
+
+		upFor, failed := s.attempt(ctx, c)
+		if ctx.Err() != nil {
+			break
+		}
+		s.Log.Warn("connection lost", "server", c.String(), "reason", failed.reason)
+		if upFor > 0 {
+			hasBeenUp, c.lastUp = true, time.Now()
+		}
 		if upFor >= s.StableAfter {
 			c.delays.reset()
 		}
-		delay := c.delays.next()
-		switch kind {
-		case failureServerKey, failureConfig:
-			c.blocked = true
-		case failureLogin:
-			c.blocked = c.lastUp.IsZero() || time.Since(c.lastUp) > s.LoginGrace
-			delay = max(delay, s.LoginDelay)
-		}
-		c.problem = reason
-		c.retryAt = time.Now().Add(delay)
+		s.record(c, failed)
+		reason = c.problem
 		s.publish(nil)
 	}
 	s.Log.Info("stopped")
 	s.setState(StateStopped, "")
 	return nil
+}
+
+// failure is why a server could not be used, or stopped working.
+type failure struct {
+	kind   failureKind
+	reason string
+}
+
+// record remembers a failure, and decides when to try the server again.
+func (s *Supervisor) record(c *candidate, failed failure) {
+	delay := c.delays.next()
+	c.problem = failed.reason
+	switch failed.kind {
+	case failureServerKey:
+		c.blocked = true
+		// Someone may be intercepting connections right now. This is the wrong
+		// moment to trust the key of a server that was never used before.
+		if !s.knownKeysOnly && len(s.servers) > 1 {
+			s.knownKeysOnly = true
+			s.Log.Warn("from now on, only servers with a known key are used")
+		}
+	case failureUnknownKey:
+		c.blocked = true
+		if s.knownKeysOnly {
+			c.problem += ". New keys are not accepted since the key of another server was refused. " +
+				"On a network that you trust, run: autossh-proxy trust " + s.Profile.Name
+		}
+	case failureConfig:
+		c.blocked = true
+	case failureForward:
+		c.blocked = c.lastUp.IsZero()
+	case failureLogin:
+		c.blocked = c.lastUp.IsZero() || time.Since(c.lastUp) > s.LoginGrace
+		delay = max(delay, s.LoginDelay)
+	}
+	c.retryAt = time.Now().Add(delay)
 }
 
 func sleep(ctx context.Context, duration time.Duration) {
@@ -298,28 +330,26 @@ func (s *Supervisor) fail(reason string) error {
 	return &PermanentError{Reason: reason}
 }
 
-// choose returns the server for the next attempt: the first in order of
-// preference that may be tried now, or else the one that may be tried soonest.
-// Servers where the check URL failed come after the others. The result is nil
-// if no server is worth another attempt.
+// choose returns the server for the next attempt: the one that was found to be
+// better, or the first in order of preference that may be tried now, or the
+// one that may be tried soonest. The result is nil if no server is worth
+// another attempt.
 func (s *Supervisor) choose(now time.Time) *candidate {
-	var best *candidate
-	better := func(a, b *candidate) bool {
-		aReady, bReady := !a.retryAt.After(now), !b.retryAt.After(now)
-		switch {
-		case aReady != bReady:
-			return aReady
-		case !aReady:
-			return a.retryAt.Before(b.retryAt)
-		}
-		return !a.checkFailed && b.checkFailed
+	if next := s.next; next != nil {
+		s.next = nil
+		return next
 	}
+	var soonest *candidate
 	for _, c := range s.servers {
-		if !c.blocked && (best == nil || better(c, best)) {
-			best = c
+		switch {
+		case c.blocked:
+		case !c.retryAt.After(now):
+			return c
+		case soonest == nil || c.retryAt.Before(soonest.retryAt):
+			soonest = c
 		}
 	}
-	return best
+	return soonest
 }
 
 // problems is the reason to give up when every server is blocked.
@@ -334,29 +364,37 @@ func (s *Supervisor) problems() string {
 	return "no server can be used: " + strings.Join(problems, "; ")
 }
 
-// attempt runs ssh once, until it ends, the tunnel turns out to be unhealthy,
-// or ctx ends. It returns how long the tunnel was up, and why it ended.
-func (s *Supervisor) attempt(ctx context.Context, c *candidate) (upFor time.Duration, kind failureKind, reason string) {
-	listen := s.Profile.Listen
-	if err := checkListen(listen); err != nil {
-		return 0, failureListen, err.Error()
-	}
+// session is one run of ssh.
+type session struct {
+	cmd    *exec.Cmd
+	listen string
+	output *sshOutput
+	exited <-chan error
+}
+
+// launch starts ssh for a server.
+func (s *Supervisor) launch(ctx context.Context, c *candidate, listen string, more ...string) (*session, *failure) {
 	if c.options == nil {
-		// Reading the configuration can run commands of the user.
+		// Once is enough for each start. Reading the configuration can run
+		// commands of the user.
 		configCtx, cancel := context.WithTimeout(ctx, configTimeout)
 		options, err := configuredOptions(configCtx, s.SSH, listen, c.Server, s.KnownHosts)
 		cancel()
 		if errors.Is(err, context.DeadlineExceeded) {
-			return 0, failureOther, "ssh took too long to read its configuration"
+			return nil, &failure{failureOther, "ssh took too long to read its configuration"}
 		}
 		if err != nil {
-			return 0, failureConfig, err.Error()
+			return nil, &failure{failureConfig, err.Error()}
 		}
 		c.options = append(timingOptions(len(s.servers) > 1), options...)
 	}
+	options := slices.Concat(more, c.options)
+	if s.knownKeysOnly {
+		options = requireKnownKey(options)
+	}
 
 	output := &sshOutput{log: s.Log}
-	cmd := exec.Command(s.SSH, sshArgs(listen, c.Server, c.options)...)
+	cmd := exec.Command(s.SSH, sshArgs(listen, c.Server, options)...)
 	cmd.Stderr = output
 	cmd.Env = append(os.Environ(), "LC_ALL=C") // Failures are recognised by their text
 	cmd.WaitDelay = 2 * time.Second            // A helper of ssh may keep stderr open
@@ -365,28 +403,44 @@ func (s *Supervisor) attempt(ctx context.Context, c *candidate) (upFor time.Dura
 	s.Log.Info("connecting", "server", c.String(), "listen", listen)
 	exited, err := startLocked(cmd)
 	if err != nil {
-		return 0, failureConfig, "cannot start ssh: " + err.Error()
+		return nil, &failure{failureConfig, "cannot start ssh: " + err.Error()}
 	}
-	s.setSSH(cmd.Process.Pid)
-	defer s.setSSH(0)
+	return &session{cmd: cmd, listen: listen, output: output, exited: exited}, nil
+}
 
-	pid := cmd.Process.Pid
-	upSince, err := s.waitUntilUp(ctx, pid, output, exited)
-	if err == nil {
-		output.established()
-		err = s.watch(ctx, c, pid, exited)
-		upFor = max(time.Since(upSince), 1)
-	}
+// finish makes sure that ssh has ended, and explains err, which is why the
+// session is over.
+func (s *Supervisor) finish(run *session, err error) failure {
 	var ended *endedError
 	if errors.As(err, &ended) {
-		kind, reason := output.explain(ended.waitErr, listen)
-		return upFor, kind, reason
+		kind, reason := run.output.explain(ended.waitErr)
+		return failure{kind, reason}
 	}
-	s.stop(cmd, exited)
+	s.stop(run.cmd, run.exited)
 	if errors.Is(err, errKeyUnsaved) {
-		return upFor, failureServerKey, err.Error()
+		return failure{failureServerKey, err.Error()}
 	}
-	return upFor, failureOther, err.Error()
+	return failure{failureOther, err.Error()}
+}
+
+// attempt runs ssh once, until it ends, the tunnel turns out to be unhealthy,
+// or ctx ends. It returns how long the tunnel was up, and why it ended.
+func (s *Supervisor) attempt(ctx context.Context, c *candidate) (upFor time.Duration, failed failure) {
+	// Without this option, ssh stays connected when it cannot open the port.
+	run, problem := s.launch(ctx, c, s.Profile.Listen, "ExitOnForwardFailure=yes")
+	if problem != nil {
+		return 0, *problem
+	}
+	s.setSSH(run.cmd.Process.Pid)
+	defer s.setSSH(0)
+
+	upSince, err := s.waitUntilUp(ctx, run)
+	if err == nil {
+		run.output.established()
+		err = s.watch(ctx, c, run)
+		upFor = max(time.Since(upSince), 1)
+	}
+	return upFor, s.finish(run, err)
 }
 
 // endedError means that ssh ended by itself.
@@ -400,7 +454,7 @@ var errKeyUnsaved = errors.New("the server's key cannot be recorded")
 
 // waitUntilUp returns nil once the proxy answers. ssh opens the port only
 // after it has logged in.
-func (s *Supervisor) waitUntilUp(ctx context.Context, sshPID int, output *sshOutput, exited <-chan error) (time.Time, error) {
+func (s *Supervisor) waitUntilUp(ctx context.Context, run *session) (time.Time, error) {
 	timeout := time.After(s.StartTimeout)
 	ticker := time.NewTicker(probeInterval)
 	defer ticker.Stop()
@@ -408,15 +462,15 @@ func (s *Supervisor) waitUntilUp(ctx context.Context, sshPID int, output *sshOut
 		select {
 		case <-ctx.Done():
 			return time.Time{}, ctx.Err()
-		case err := <-exited:
+		case err := <-run.exited:
 			return time.Time{}, &endedError{err}
 		case <-timeout:
 			return time.Time{}, fmt.Errorf("the tunnel was not up after %v", s.StartTimeout)
 		case <-ticker.C:
-			if message := output.keyUnsaved(); message != "" {
+			if message := run.output.keyUnsaved(); message != "" {
 				return time.Time{}, fmt.Errorf("%w: %s", errKeyUnsaved, message)
 			}
-			if works, _ := s.probe(sshPID, probeTimeout); works {
+			if works, _ := probe(run.listen, run.cmd.Process.Pid, probeTimeout); works {
 				return time.Now(), nil
 			}
 		}
@@ -424,28 +478,51 @@ func (s *Supervisor) waitUntilUp(ctx context.Context, sshPID int, output *sshOut
 }
 
 // watch checks a tunnel that is up, and returns why it should be given up.
-func (s *Supervisor) watch(ctx context.Context, c *candidate, sshPID int, exited <-chan error) error {
-	s.Log.Info("up", "server", c.String(), "listen", s.Profile.Listen)
+//
+// If the tunnel works but the check page cannot be reached, another server may
+// do better. Changing servers cuts open connections, so watch first tries the
+// others next to the running tunnel. If the page fails there too, then the page
+// is the likely cause, and the tunnel stays.
+func (s *Supervisor) watch(ctx context.Context, c *candidate, run *session) error {
+	s.Log.Info("up", "server", c.String(), "listen", run.listen)
 	c.problem = ""
 	s.setState(StateUp, "")
 	s.publish(c)
 
 	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	var search chan searchResult // Nil unless a search is under way
+	defer func() {
+		cancel()
+		if search != nil {
+			<-search // It has its own ssh, which must end first
+		}
+	}()
 	results := make(chan error, 1)
 	check := func() {
-		go func() { results <- s.check(ctx, sshPID) }()
+		go func() { results <- s.check(ctx, run) }()
 	}
 	check()
 	failures := 0
-	var unhealthySince time.Time
+	var unhealthySince, lastSearch time.Time
+	var pageErr error
 	for {
 		var err error
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case err := <-exited:
+		case err := <-run.exited:
 			return &endedError{err}
+		case found := <-search:
+			search, lastSearch = nil, time.Now()
+			for other, failed := range found.failures {
+				s.record(other, failed)
+			}
+			s.publish(c)
+			if found.better != nil && !unhealthySince.IsZero() {
+				s.next = found.better
+				return pageErr
+			}
+			continue
 		case err = <-results:
 			time.AfterFunc(s.CheckInterval, func() {
 				if ctx.Err() == nil {
@@ -456,12 +533,9 @@ func (s *Supervisor) watch(ctx context.Context, c *candidate, sshPID int, exited
 
 		if err == nil {
 			failures = 0
-			for _, other := range s.servers {
-				other.checkFailed = false
-			}
 			if !unhealthySince.IsZero() {
 				s.Log.Info("healthy again", "server", c.String())
-				unhealthySince, c.problem = time.Time{}, ""
+				unhealthySince, lastSearch, c.problem = time.Time{}, time.Time{}, ""
 				s.setState(StateUp, "")
 				s.publish(c)
 			}
@@ -474,38 +548,88 @@ func (s *Supervisor) watch(ctx context.Context, c *candidate, sshPID int, exited
 		if errors.Is(err, errSilent) {
 			return err
 		}
-		// The tunnel works, but the check URL does not. Another server may do
-		// better. If the check fails on all of them, then its target is the
-		// likely cause, and changing servers would only cut connections.
-		c.checkFailed = true
-		if !unhealthySince.IsZero() && time.Since(unhealthySince) >= s.RecheckAfter {
-			for _, other := range s.servers {
-				other.checkFailed = other == c
-			}
-		}
-		if next := s.choose(time.Now()); next != nil && next != c && !next.checkFailed && !next.retryAt.After(time.Now()) {
-			return err
-		}
+		pageErr = err
 		if unhealthySince.IsZero() {
-			s.Log.Warn("unhealthy, but no better server is available", "server", c.String(), "reason", err.Error())
+			s.Log.Warn("unhealthy", "server", c.String(), "reason", err.Error())
 			unhealthySince, c.problem = time.Now(), err.Error()
 			s.setState(StateUnhealthy, err.Error())
 			s.publish(c)
 		}
+		if search == nil && len(s.servers) > 1 && (lastSearch.IsZero() || time.Since(lastSearch) >= s.RecheckAfter) {
+			search = make(chan searchResult, 1)
+			go func(result chan<- searchResult) { result <- s.search(ctx, c) }(search)
+		}
 	}
 }
 
+// searchResult is what a search for a better server found.
+type searchResult struct {
+	better   *candidate // Nil if there is none
+	failures map[*candidate]failure
+}
+
+// search looks for a server through which the check page can be reached, while
+// the tunnel through the current one stays up. Until it returns, it is the only
+// one to use the options of the other servers.
+func (s *Supervisor) search(ctx context.Context, current *candidate) searchResult {
+	result := searchResult{failures: map[*candidate]failure{}}
+	for _, c := range s.servers {
+		if c == current || c.blocked || c.retryAt.After(time.Now()) || ctx.Err() != nil {
+			continue
+		}
+		failed := s.try(ctx, c)
+		if failed == nil {
+			result.better = c
+			break
+		}
+		if ctx.Err() != nil {
+			break // The failure is not the server's
+		}
+		result.failures[c] = *failed
+		if failed.kind == failureServerKey {
+			break // Let record decide how to go on
+		}
+	}
+	return result
+}
+
+// try connects to a server on a temporary local port and checks the page.
+func (s *Supervisor) try(ctx context.Context, c *candidate) *failure {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return &failure{failureOther, err.Error()}
+	}
+	listen := listener.Addr().String()
+	listener.Close()
+
+	// Forwards from the user's configuration may be in use by the running
+	// tunnel. That is no problem here.
+	run, problem := s.launch(ctx, c, listen, "ExitOnForwardFailure=no")
+	if problem != nil {
+		return problem
+	}
+	if _, err = s.waitUntilUp(ctx, run); err == nil {
+		err = checkPage(ctx, probeAddress(listen), s.Profile.CheckURL)
+	}
+	if err == nil {
+		s.stop(run.cmd, run.exited)
+		return nil
+	}
+	failed := s.finish(run, err)
+	return &failed
+}
+
 // check tests a running tunnel: whether its proxy answers and, if the profile
-// has a check URL, whether that page can be reached. The path to the server
-// needs no test here, because ssh ends when the server stops responding.
-func (s *Supervisor) check(ctx context.Context, sshPID int) error {
-	if works, _ := s.probe(sshPID, checkTimeout); !works {
+// has a check page, whether that can be reached. The path to the server needs
+// no test here, because ssh ends when the server stops responding.
+func (s *Supervisor) check(ctx context.Context, run *session) error {
+	if works, _ := probe(run.listen, run.cmd.Process.Pid, checkTimeout); !works {
 		return errSilent
 	}
 	if s.Profile.CheckURL == "" {
 		return nil
 	}
-	return checkPage(ctx, probeAddress(s.Profile.Listen), s.Profile.CheckURL)
+	return checkPage(ctx, probeAddress(run.listen), s.Profile.CheckURL)
 }
 
 // startLocked starts cmd and returns a channel that delivers the result of

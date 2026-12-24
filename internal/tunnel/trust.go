@@ -1,0 +1,65 @@
+package tunnel
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"os/exec"
+	"slices"
+	"strconv"
+	"time"
+
+	"github.com/devarashs/autossh-proxy/internal/profile"
+)
+
+// Trust connects to a server once, so that ssh records its key. With a
+// terminal, ssh shows the fingerprint of a new key and asks whether to accept
+// it. What ssh prints goes to messages.
+func Trust(ctx context.Context, ssh, knownHosts string, server profile.Server, terminal *os.File, messages io.Writer) error {
+	configCtx, cancel := context.WithTimeout(ctx, configTimeout)
+	defer cancel()
+	options, err := configuredOptions(configCtx, ssh, profile.DefaultListen, server, knownHosts)
+	if err != nil {
+		return err
+	}
+	if terminal == nil {
+		options = append(options, "BatchMode=yes")
+	} else if i := slices.Index(options, acceptNewKey); i >= 0 {
+		options[i] = "StrictHostKeyChecking=ask"
+	}
+	args := []string{"-T", "-p", strconv.Itoa(server.Port)}
+	for _, option := range slices.Concat([]string{
+		"LogLevel=INFO", "ConnectTimeout=15", "ServerAliveInterval=10", "ServerAliveCountMax=3",
+		"ControlMaster=no", "ControlPath=none", "ClearAllForwardings=yes",
+	}, options) {
+		args = append(args, "-o", option)
+	}
+	if server.Identity != "" {
+		args = append(args, "-i", server.Identity)
+	}
+	args = append(args, server.User+"@"+server.Host, "true")
+
+	output := &sshOutput{log: slog.New(slog.DiscardHandler), echo: messages}
+	// Not in a process group of its own, which could not read the terminal.
+	cmd := exec.CommandContext(ctx, ssh, args...)
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	cmd.WaitDelay = 2 * time.Second
+	cmd.Stderr = output
+	if terminal != nil {
+		cmd.Stdin = terminal
+	}
+	err = cmd.Run()
+	if message := output.keyUnsaved(); message != "" {
+		return fmt.Errorf("%w: %s", errKeyUnsaved, message)
+	}
+	// Any other code comes from the server, which may not allow commands.
+	var exit *exec.ExitError
+	if err == nil || errors.As(err, &exit) && exit.ExitCode() > 0 && exit.ExitCode() != 255 {
+		return nil
+	}
+	_, reason := output.explain(err)
+	return errors.New(reason)
+}

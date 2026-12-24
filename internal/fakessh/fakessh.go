@@ -30,6 +30,8 @@ const (
 	JumpLogin  = "jump-login"  // A jump host refuses the key
 	ChangedKey = "changed-key" // The server's key is not the recorded one
 	Stubborn   = "stubborn"    // Like Up, but ignores a request to stop
+	BusyPort   = "busy-port"   // A forward from the user's configuration cannot be opened
+	NewKey     = "new-key"     // Like Up, unless only known keys are accepted
 	UnsavedKey = "unsaved-key" // Like Up, but the server's key cannot be recorded
 )
 
@@ -58,7 +60,7 @@ func Main() {
 	if err := os.Rename(call+".tmp", call); err != nil {
 		panic(err)
 	}
-	_, host, _ := strings.Cut(os.Args[len(os.Args)-1], "@")
+	host := hostIn(os.Args[1:])
 	mode, err := os.ReadFile(filepath.Join(dir, "mode-"+host))
 	if err != nil {
 		mode, err = os.ReadFile(filepath.Join(dir, "mode"))
@@ -75,6 +77,12 @@ func Main() {
 		fail("ssh: connect to host vps.example.com port 22: Connection refused\r\n")
 	case Login:
 		fail("alice@vps.example.com: Permission denied (publickey).\r\n")
+	case BusyPort:
+		fail("bind [127.0.0.1]:5432: Address already in use\r\nCould not request local forwarding.\r\n")
+	case NewKey:
+		if slices.Contains(os.Args, "StrictHostKeyChecking=yes") {
+			fail("No ED25519 host key is known for " + host + " and you have requested strict checking.\r\nHost key verification failed.\r\n")
+		}
 	case JumpLogin:
 		fail("bob@jump: Permission denied (publickey).\r\nConnection closed by UNKNOWN port 65535\r\n")
 	case ChangedKey:
@@ -90,6 +98,9 @@ func Main() {
 		fmt.Fprint(os.Stderr, "Failed to add the host to the list of known hosts (/x).\r\n")
 	}
 
+	if !slices.Contains(os.Args, "-D") { // A single command
+		os.Exit(0)
+	}
 	address := os.Args[slices.Index(os.Args, "-D")+1]
 	listener, err := net.Listen("tcp", address)
 	if err != nil {
@@ -226,8 +237,17 @@ type Call struct {
 
 // Host is the server that the run connected to.
 func (c Call) Host() string {
-	_, host, _ := strings.Cut(c.Args[len(c.Args)-1], "@")
-	return host
+	return hostIn(c.Args)
+}
+
+// hostIn finds the host in the user@host argument, which a command may follow.
+func hostIn(args []string) string {
+	for _, arg := range slices.Backward(args) {
+		if _, host, found := strings.Cut(arg, "@"); found {
+			return host
+		}
+	}
+	return ""
 }
 
 // Calls returns all runs so far, oldest first.
