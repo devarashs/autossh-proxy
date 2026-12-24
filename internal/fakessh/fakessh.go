@@ -101,9 +101,8 @@ func Main() {
 
 	if !slices.Contains(os.Args, "-D") { // A single command
 		if string(mode) == NewKey || string(mode) == NewKeyLogin {
-			fmt.Fprint(os.Stderr, "Warning: Permanently added 'x' (ED25519) to the list of known hosts.\r\n"+
-				"Host key fingerprint is SHA256:abc+/1\r\n+--[ED25519 256]--+\r\n|     . o .       |\r\n+----[SHA256]-----+\r\n"+
-				"Host key fingerprint is SHA256:fromTheBanner\r\n")
+			fmt.Fprint(os.Stderr, "debug1: Connecting to x\r\ndebug1: Server host key: ssh-ed25519 SHA256:abc+/1\r\n"+
+				"Warning: Permanently added 'x' (ED25519) to the list of known hosts.\r\n")
 		}
 		if string(mode) == NewKeyLogin {
 			fail("alice@vps: Permission denied (publickey).\r\n")

@@ -27,15 +27,17 @@ func Trust(ctx context.Context, ssh, knownHosts string, server profile.Server, t
 	if err != nil {
 		return "", err
 	}
+	level := "LogLevel=INFO"
 	if terminal == nil {
-		// VisualHostKey makes ssh print the fingerprint.
-		options = append(options, "BatchMode=yes", "VisualHostKey=yes")
+		// For a new key, ssh prints the fingerprint only at this level.
+		level = "LogLevel=DEBUG1"
+		options = append(options, "BatchMode=yes")
 	} else if i := slices.Index(options, acceptNewKey); i >= 0 {
 		options[i] = "StrictHostKeyChecking=ask"
 	}
 	args := []string{"-T", "-p", strconv.Itoa(server.Port)}
 	for _, option := range slices.Concat([]string{
-		"LogLevel=INFO", "ConnectTimeout=15", "ServerAliveInterval=10", "ServerAliveCountMax=3",
+		level, "ConnectTimeout=15", "ServerAliveInterval=10", "ServerAliveCountMax=3",
 		"ControlMaster=no", "ControlPath=none", "ClearAllForwardings=yes",
 		"RemoteCommand=none", // It cannot be combined with a command
 	}, options) {

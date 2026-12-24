@@ -422,8 +422,8 @@ func TestTrust(t *testing.T) {
 	b.want(exitOK, "trust", "home")
 	b.wantText(b.stderr, "the key of alice@backup.example.com:2222 was new, and was recorded without being confirmed")
 	b.wantText(b.stderr, "provider: SHA256:abc+/1\n")
-	if strings.Contains(b.stderr, ". o .") {
-		t.Errorf("trust shows the picture of the key: %s", b.stderr)
+	if strings.Contains(b.stderr, "debug1") {
+		t.Errorf("trust shows debug output: %s", b.stderr)
 	}
 
 	b.fake.SetHostMode("backup.example.com", fakessh.ChangedKey)

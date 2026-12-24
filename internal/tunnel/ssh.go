@@ -154,8 +154,7 @@ var (
 	offendingKey    = regexp.MustCompile(`^Offending \S+ key in (.+):\d+$`)
 	unknownKey      = regexp.MustCompile(`^No \S+ host key is known for `)
 	keyAdded        = regexp.MustCompile(`^Warning: Permanently added `)
-	fingerprint     = regexp.MustCompile(`^Host key fingerprint is (SHA256:[A-Za-z0-9+/=]+)$`)
-	keyArt          = regexp.MustCompile(`^(\+-.*-\+|\|.{17}\|)$`) // The picture of a key
+	fingerprint     = regexp.MustCompile(`^debug1: Server host key: \S+ (SHA256:[A-Za-z0-9+/=]+)$`)
 	keyNotRecorded  = regexp.MustCompile(`^Failed to add the host to the list of known hosts`)
 	// ssh prints this for each connection of the user that a server cannot make.
 	// It says nothing about the tunnel, and does not belong in a log.
@@ -228,17 +227,21 @@ func printable(text string) string {
 
 func (o *sshOutput) line(line string) {
 	line = printable(line)
-	if line == "" || connectionFailed.MatchString(line) || keyArt.MatchString(line) {
+	if line == "" || connectionFailed.MatchString(line) {
+		return
+	}
+	if strings.HasPrefix(line, "debug1: ") {
+		if match := fingerprint.FindStringSubmatch(line); match != nil {
+			if o.print != "" && o.print != match[1] {
+				match[1] = ambiguous
+			}
+			o.print = match[1]
+		}
 		return
 	}
 	o.log.Info("ssh: " + line)
 	if o.echo != nil {
 		fmt.Fprintln(o.echo, line)
-	}
-	// ssh prints these before anything that the server can choose, so the first
-	// one counts.
-	if match := fingerprint.FindStringSubmatch(line); match != nil && o.print == "" {
-		o.print = match[1]
 	}
 	if keyAdded.MatchString(line) {
 		o.added = true
@@ -272,6 +275,10 @@ func (o *sshOutput) established() {
 	o.sshMessages = sshMessages{}
 }
 
+// ambiguous stands in for a fingerprint if there is none, or more than one. A
+// jump host can print a line that looks like ssh's own.
+const ambiguous = "unknown, see 'ssh-keygen -l'"
+
 // unconfirmedKey returns the fingerprint of a key that ssh has just recorded.
 func (o *sshOutput) unconfirmedKey() string {
 	o.mu.Lock()
@@ -280,7 +287,7 @@ func (o *sshOutput) unconfirmedKey() string {
 		return ""
 	}
 	if o.print == "" {
-		return "unknown"
+		return ambiguous
 	}
 	return o.print
 }

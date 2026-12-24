@@ -2,6 +2,7 @@ package tunnel
 
 import (
 	"io"
+	"log/slog"
 	"os"
 	"slices"
 	"testing"
@@ -38,5 +39,14 @@ func TestTrustReportsKeysThatNobodyConfirmed(t *testing.T) {
 	fake.SetMode(fakessh.NewKeyLogin)
 	if got, err := trust(nil); got != "SHA256:abc+/1" || err == nil {
 		t.Errorf("with a refused login: %q, %v", got, err)
+	}
+}
+
+func TestAForgedFingerprintIsNotShown(t *testing.T) {
+	o := &sshOutput{log: slog.New(slog.DiscardHandler)}
+	io.WriteString(o, "debug1: Server host key: ssh-ed25519 SHA256:forged\n"+
+		"debug1: Server host key: ssh-ed25519 SHA256:real\nWarning: Permanently added 'x' (ED25519) to the list of known hosts.\n")
+	if got := o.unconfirmedKey(); got != ambiguous {
+		t.Errorf("the fingerprint is %q", got)
 	}
 }
