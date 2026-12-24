@@ -21,18 +21,19 @@ const dirVariable = "FAKE_SSH_DIR"
 
 // Modes of the fake, chosen with Fake.SetMode.
 const (
-	Up         = "up"          // Works as a SOCKS proxy until stopped
-	NoExit     = "no-exit"     // Like Up, but nothing can be reached through it
-	Hang       = "hang"        // Runs but never listens
-	Deaf       = "deaf"        // Listens but never answers
-	Refused    = "refused"     // The server cannot be reached
-	Login      = "login"       // The server refuses the key
-	JumpLogin  = "jump-login"  // A jump host refuses the key
-	ChangedKey = "changed-key" // The server's key is not the recorded one
-	Stubborn   = "stubborn"    // Like Up, but ignores a request to stop
-	BusyPort   = "busy-port"   // A forward from the user's configuration cannot be opened
-	NewKey     = "new-key"     // Like Up, unless only known keys are accepted
-	UnsavedKey = "unsaved-key" // Like Up, but the server's key cannot be recorded
+	Up          = "up"            // Works as a SOCKS proxy until stopped
+	NoExit      = "no-exit"       // Like Up, but nothing can be reached through it
+	Hang        = "hang"          // Runs but never listens
+	Deaf        = "deaf"          // Listens but never answers
+	Refused     = "refused"       // The server cannot be reached
+	Login       = "login"         // The server refuses the key
+	JumpLogin   = "jump-login"    // A jump host refuses the key
+	ChangedKey  = "changed-key"   // The server's key is not the recorded one
+	Stubborn    = "stubborn"      // Like Up, but ignores a request to stop
+	BusyPort    = "busy-port"     // A forward from the user's configuration cannot be opened
+	NewKey      = "new-key"       // Like Up, unless only known keys are accepted
+	NewKeyLogin = "new-key-login" // Records a new key, then refuses the login
+	UnsavedKey  = "unsaved-key"   // Like Up, but the server's key cannot be recorded
 )
 
 // Main runs the fake and exits, if this process was started as ssh.
@@ -99,6 +100,14 @@ func Main() {
 	}
 
 	if !slices.Contains(os.Args, "-D") { // A single command
+		if string(mode) == NewKey || string(mode) == NewKeyLogin {
+			fmt.Fprint(os.Stderr, "Warning: Permanently added 'x' (ED25519) to the list of known hosts.\r\n"+
+				"Host key fingerprint is SHA256:abc+/1\r\n+--[ED25519 256]--+\r\n|     . o .       |\r\n+----[SHA256]-----+\r\n"+
+				"Host key fingerprint is SHA256:fromTheBanner\r\n")
+		}
+		if string(mode) == NewKeyLogin {
+			fail("alice@vps: Permission denied (publickey).\r\n")
+		}
 		os.Exit(0)
 	}
 	address := os.Args[slices.Index(os.Args, "-D")+1]
