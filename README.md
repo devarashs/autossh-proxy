@@ -22,7 +22,7 @@ The primary goal of this script is to provide a convenient way to:
 
 - **Bypass Network Restrictions:** Access content or services that might be blocked by your local network.
 - **Improve Network Quality:** Route your internet traffic through a server with a better connection to a specific destination.
-- **Secure Your Connection:** Encrypt your internet traffic, protecting it from eavesdropping on untrusted networks (like public Wi-Fi).
+- **Secure Your Connection:** Encrypt your internet traffic, protecting it from eavesdropping between you and your server on untrusted networks (like public Wi-Fi). See [Server keys](#server-keys).
 
 ## Use Cases
 
@@ -69,6 +69,14 @@ The script includes a function to automatically install these dependencies if th
 Proxy configurations are saved in `$HOME/.ssh_settings/proxies.conf`. This file should not be manually edited. Use the script's menu options to manage your proxy configurations.
 
 Starting a proxy waits until the tunnel accepts connections, for at most 20 seconds. On a slow connection, set another limit with `AUTOSSH_PROXY_START_TIMEOUT=25 ./start.sh`. Keep it below 30, the time after which `autossh` retries a failed first connection instead of stopping.
+
+## Server keys
+
+The first time you connect to a server, its key is recorded in `~/.ssh/known_hosts`, the file that plain `ssh` uses. After that, the script refuses to connect if the server presents a different key, because someone may be intercepting the connection.
+
+The first connection is trusted without asking. Make it from a network you trust, or connect once with plain `ssh` and compare the fingerprint with the one from your hosting provider. Earlier versions of this script did not check server keys, so the first start after an update also counts as a first connection.
+
+If you reinstalled the server, remove the old key with the `ssh-keygen` command that the script prints. This needs OpenSSH 7.6 or later.
 
 ## Support
 

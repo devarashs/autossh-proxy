@@ -273,6 +273,9 @@ test_start_passes_profile_to_tunnel() {
     assert_tunnel_args -o "ServerAliveInterval 60"
     assert_tunnel_args -o "ServerAliveCountMax 3"
     assert_tunnel_args -o "ExitOnForwardFailure=yes"
+    assert_tunnel_args -o "ControlPath=none"
+    assert_tunnel_args -o "StrictHostKeyChecking=accept-new"
+    assert_tunnel_args -o "UserKnownHostsFile=\"$BOX_HOME/.ssh/known_hosts\""
     assert_tunnel_args -i "$KEY" alice@vps.example.com
 }
 
@@ -353,6 +356,45 @@ test_start_reports_a_tunnel_that_fails() {
     assert_output "No running proxies."
 }
 
+test_start_refuses_a_changed_server_key() {
+    save_profile home
+    echo changed-key > "$STUB_DIR/autossh_mode"
+    run 1 1 2 0
+    assert_output "Error: The key of server 'vps-alias' is not the one recorded in /home/alice/.ssh/known_hosts."
+    assert_output "ssh-keygen -f /home/alice/.ssh/known_hosts -R 'vps-alias'"
+    assert_output "Failed to start proxy."
+    refute_output "SOCKS proxy running"
+    assert_output "No running proxies."
+}
+
+test_start_never_puts_server_text_in_a_command() {
+    save_profile home
+    echo hostile-banner > "$STUB_DIR/autossh_mode"
+    run 1 1 0
+    assert_output "Error: The server's key is not the one that was recorded."
+    assert_output "Failed to start proxy."
+    refute_output "ssh-keygen"
+    refute_output $'\033'
+    refute_output $'\007'
+}
+
+test_start_quotes_the_path_in_the_command() {
+    save_profile home
+    echo changed-key > "$STUB_DIR/autossh_mode"
+    sed -i "s|/home/alice/.ssh/known_hosts:7|/tmp/a b\$(echo INJECTED):7|" "$BIN/autossh"
+    run 1 1 0
+    assert_output 'ssh-keygen -f /tmp/a\ b\$\(echo\ INJECTED\) -R'
+}
+
+test_start_needs_a_place_to_record_server_keys() {
+    save_profile home
+    mkdir "$BOX_HOME/.ssh/known_hosts"
+    run 1 1 0
+    assert_output "so the server's key cannot be checked."
+    assert_output "Failed to start proxy."
+    [ "$(tunnel_count)" -eq 0 ] || fail "a tunnel was started"
+}
+
 test_start_gives_up_on_a_tunnel_that_never_listens() {
     save_profile home
     echo hang > "$STUB_DIR/autossh_mode"
@@ -431,6 +473,28 @@ test_list_marks_a_tunnel_that_is_not_connected() {
     echo "$pid:home" > "$PIDS"
     run 2 0
     assert_output "1 - home (PID: $pid) - not connected, autossh is trying again"
+}
+
+test_list_explains_a_key_that_changed_later() {
+    echo hang > "$STUB_DIR/autossh_mode"
+    mkdir -p "$CONFIG_DIR"
+    "$BIN/autossh" -M 0 -N -D "127.0.0.1:$PORT" alice@vps.example.com &
+    local pid=$!
+    eventually tunnel_started || fail "no tunnel was started"
+    echo "$pid:home" > "$PIDS"
+    printf 'Host key for vps-alias has changed and you have requested strict checking.\r\n' > "$CONFIG_DIR/autossh-$PORT.log"
+    run 2 0
+    assert_output "Messages of ssh: $CONFIG_DIR/autossh-$PORT.log"
+    assert_output "-R 'vps-alias'"
+}
+
+test_start_empties_the_log() {
+    save_profile home
+    echo "an old message" > "$CONFIG_DIR/autossh-$PORT.log"
+    echo exit > "$STUB_DIR/autossh_mode"
+    run 1 1 0
+    refute_output "an old message"
+    assert_file "$CONFIG_DIR/autossh-$PORT.log" "stub: Permission denied (publickey)."
 }
 
 test_list_drops_stopped_tunnels() {
