@@ -12,7 +12,7 @@ func TestServerTextIsNeverPartOfACommand(t *testing.T) {
 	explain := func(output string) string {
 		o := &sshOutput{log: slog.New(slog.DiscardHandler)}
 		io.WriteString(o, output)
-		kind, reason := o.explain(nil, "127.0.0.1:1080")
+		kind, reason := o.explain(nil)
 		if kind != failureServerKey {
 			t.Errorf("output %q gives kind %d", output, kind)
 		}
@@ -35,7 +35,7 @@ func TestNoCommandWithAJumpHost(t *testing.T) {
 	io.WriteString(o, "Offending ED25519 key in /x' ; echo INJECTED ; ':1\r\n"+
 		"Host key for y has changed and you have requested strict checking.\r\n"+
 		"Host key verification failed.\r\nConnection closed by UNKNOWN port 65535\r\n")
-	kind, reason := o.explain(nil, "127.0.0.1:1080")
+	kind, reason := o.explain(nil)
 	if kind != failureServerKey || strings.Contains(reason, "ssh-keygen") || strings.Contains(reason, "INJECTED") {
 		t.Errorf("a jump host's banner leads to kind %d, %q", kind, reason)
 	}

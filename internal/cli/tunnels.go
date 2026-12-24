@@ -29,7 +29,7 @@ func (a *app) start(args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := checkKey(p.Servers[0].Identity); err != nil {
+	if err := a.checkKeys(p); err != nil {
 		return err
 	}
 	a.warnAbout(p)
@@ -50,6 +50,24 @@ func (a *app) start(args []string) error {
 		return err
 	}
 	return a.waitUntilUp(p, *wait, exited)
+}
+
+// checkKeys fails if no server has a usable key file. If only some lack one,
+// the others can still carry the tunnel.
+func (a *app) checkKeys(p profile.Profile) error {
+	var problems []error
+	for _, server := range p.Servers {
+		if err := checkKey(server.Identity); err != nil {
+			problems = append(problems, fmt.Errorf("%s: %w", server, err))
+		}
+	}
+	if len(problems) == len(p.Servers) {
+		return problems[0]
+	}
+	for _, problem := range problems {
+		a.warn("%v", problem)
+	}
+	return nil
 }
 
 // spawn starts this program again in the background, to run the tunnel.
@@ -110,6 +128,11 @@ func (a *app) waitUntilUp(p profile.Profile, wait time.Duration, exited <-chan e
 			fmt.Fprintf(a.stdout, "%s is up: SOCKS5 proxy on %s through %s\n", p.Name, status.Listen, status.Server)
 			if status.Unconfirmed {
 				a.warn("the port answers, but this system does not tell whether it belongs to ssh")
+			}
+			for _, server := range status.Servers {
+				if server.Role == "failed" {
+					a.warn("%s is not used: %s", server.Server, server.Detail)
+				}
 			}
 			return nil
 		case status.State == tunnel.StateFailed:
@@ -213,6 +236,17 @@ func (a *app) printStatuses(statuses []tunnel.Status) error {
 		if s.Detail != "" {
 			fmt.Fprintf(a.stdout, "\n%s: %s\n", s.Name, s.Detail)
 		}
+		if len(s.Servers) < 2 {
+			continue
+		}
+		fmt.Fprintf(a.stdout, "\nServers of %s:\n", s.Name)
+		for i, server := range s.Servers {
+			fmt.Fprintf(a.stdout, "  %d. %s: %s", i+1, server.Server, server.Role)
+			if server.Detail != "" {
+				fmt.Fprintf(a.stdout, " (%s)", server.Detail)
+			}
+			fmt.Fprintln(a.stdout)
+		}
 	}
 	return nil
 }
@@ -276,9 +310,55 @@ func (a *app) runForeground(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
 	err = a.runtime.Host(ctx, p, ssh, filepath.Join(userHome, ".ssh", "known_hosts"), extra)
+	if errors.Is(err, tunnel.ErrAlreadyRunning) {
+		fmt.Fprintf(a.stderr, "error: %s: %v; stop it first with: autossh-proxy stop %s\n", p.Name, err, p.Name)
+		return exitCode(exitPermanent)
+	}
 	var permanent *tunnel.PermanentError
 	if errors.As(err, &permanent) {
 		return exitCode(exitPermanent) // The log has the reason
 	}
 	return err
+}
+
+// trust records the keys of all servers while the user is on a network that
+// they trust. Otherwise, a standby server's key would be accepted unseen when
+// it is needed for the first time.
+func (a *app) trust(args []string) error {
+	names, err := parse(a.flags("trust"), args, 1, 1)
+	if err != nil {
+		return err
+	}
+	p, err := a.store.Get(names[0])
+	if err != nil {
+		return err
+	}
+	ssh, err := exec.LookPath("ssh")
+	if err != nil {
+		return err
+	}
+	userHome, err := os.UserHomeDir()
+	if err != nil {
+		return err
+	}
+	var terminal *os.File
+	if a.interactive {
+		terminal = a.terminal
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	failed := 0
+	for _, server := range p.Servers {
+		fmt.Fprintf(a.stdout, "Connecting to %s\n", server)
+		if err := tunnel.Trust(ctx, ssh, filepath.Join(userHome, ".ssh", "known_hosts"), server, terminal, a.stderr); err != nil {
+			failed++
+			fmt.Fprintf(a.stderr, "error: %s: %v\n", server, err)
+			continue
+		}
+		fmt.Fprintf(a.stdout, "%s: connected, and its key is recorded\n", server)
+	}
+	if failed > 0 {
+		return fmt.Errorf("%d of %d servers could not be checked", failed, len(p.Servers))
+	}
+	return nil
 }

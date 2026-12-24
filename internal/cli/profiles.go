@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -18,67 +19,84 @@ import (
 
 // field is one setting that a user can give as a flag or type at a prompt.
 type field struct {
-	flag, usage, prompt string
-	required            bool
-	get                 func(profile.Profile) string
-	set                 func(*profile.Profile, string) error
+	flag, usage string
+	prompt      string // Empty if the program never asks for it
+	required    bool
+	get         func(p profile.Profile, server int) string
+	set         func(p *profile.Profile, server int, text string) error
 }
 
 var fields = []field{
 	{
 		flag: "host", usage: "server host `name` or IP address", prompt: "Server host (name or IP address)", required: true,
-		get: func(p profile.Profile) string { return p.Servers[0].Host },
-		set: func(p *profile.Profile, text string) error {
-			p.Servers[0].Host = text
+		get: func(p profile.Profile, n int) string { return p.Servers[n].Host },
+		set: func(p *profile.Profile, n int, text string) error {
+			p.Servers[n].Host = text
 			return profile.ValidateHost(text)
 		},
 	},
 	{
 		flag: "user", usage: "SSH `user` name", prompt: "SSH user", required: true,
-		get: func(p profile.Profile) string { return p.Servers[0].User },
-		set: func(p *profile.Profile, text string) error {
-			p.Servers[0].User = text
+		get: func(p profile.Profile, n int) string { return p.Servers[n].User },
+		set: func(p *profile.Profile, n int, text string) error {
+			p.Servers[n].User = text
 			return profile.ValidateUser(text)
 		},
 	},
 	{
 		flag: "port", usage: "SSH `port` (default 22)", prompt: "SSH port",
-		get: func(p profile.Profile) string { return strconv.Itoa(p.Servers[0].Port) },
-		set: func(p *profile.Profile, text string) (err error) {
-			p.Servers[0].Port, err = profile.ParsePort(text)
+		get: func(p profile.Profile, n int) string { return strconv.Itoa(p.Servers[n].Port) },
+		set: func(p *profile.Profile, n int, text string) (err error) {
+			p.Servers[n].Port, err = profile.ParsePort(text)
 			return err
 		},
 	},
 	{
 		flag: "key", usage: "`path` of the private key (default: let ssh choose)", prompt: "Private key path (- to let ssh choose)",
-		get: func(p profile.Profile) string {
-			if p.Servers[0].Identity == "" {
+		get: func(p profile.Profile, n int) string {
+			if p.Servers[n].Identity == "" {
 				return "-"
 			}
-			return p.Servers[0].Identity
+			return p.Servers[n].Identity
 		},
 		set: setKey,
 	},
 	{
 		flag: "listen", usage: "local SOCKS `address`, as a port or host:port (default 127.0.0.1:1080)", prompt: "Local SOCKS port",
-		get: func(p profile.Profile) string { return p.Listen },
-		set: func(p *profile.Profile, text string) (err error) {
+		get: func(p profile.Profile, _ int) string { return p.Listen },
+		set: func(p *profile.Profile, _ int, text string) (err error) {
 			p.Listen, err = profile.ParseListen(text)
 			return err
 		},
 	},
+	{
+		flag: "check", usage: "web `address` that must be reachable through the tunnel (- for none)",
+		set: func(p *profile.Profile, _ int, text string) error {
+			if text == "-" {
+				text = ""
+			}
+			p.CheckURL = text
+			if text == "" {
+				return nil
+			}
+			return profile.ValidateCheckURL(text)
+		},
+	},
 }
 
-func setKey(p *profile.Profile, text string) error {
+// serverFields are the ones that belong to a server, not to the profile.
+var serverFields = fields[:4]
+
+func setKey(p *profile.Profile, n int, text string) error {
 	if text == "" || text == "-" {
-		p.Servers[0].Identity = ""
+		p.Servers[n].Identity = ""
 		return nil
 	}
 	path, err := profile.ExpandPath(text)
 	if err != nil {
 		return err
 	}
-	p.Servers[0].Identity = path
+	p.Servers[n].Identity = path
 	return checkKey(path)
 }
 
@@ -105,9 +123,11 @@ func (a *app) warnAbout(p profile.Profile) {
 	if !profile.IsLoopback(p.Listen) {
 		a.warn("%s can be reached from other computers. The proxy asks for no password, so anyone who can connect to it can use your server.", p.Listen)
 	}
-	key := p.Servers[0].Identity
-	if info, err := os.Stat(key); err == nil && runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
-		a.warn("other users can access the private key %s, so ssh will not use it. Run: chmod 600 '%s'", key, key)
+	for _, server := range p.Servers {
+		key := server.Identity
+		if info, err := os.Stat(key); err == nil && runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
+			a.warn("other users can access the private key %s, so ssh will not use it. Run: chmod 600 '%s'", key, key)
+		}
 	}
 	if profiles, err := a.store.Load(); err == nil {
 		for _, other := range profiles {
@@ -116,22 +136,20 @@ func (a *app) warnAbout(p profile.Profile) {
 			}
 		}
 	}
-	if len(p.Servers) > 1 {
-		a.warn("the profile has %d servers, but only the first one is used", len(p.Servers))
-	}
 }
 
-// fill sets the fields given as flags. With ask, it prompts for the others.
-func (a *app) fill(p *profile.Profile, given map[string]string, ask bool) error {
+// fill sets those of the fields that are given as flags, for the server at
+// index n. With ask, it prompts for the others.
+func (a *app) fill(p *profile.Profile, n int, fields []field, given map[string]string, ask bool) error {
 	for _, f := range fields {
 		text, ok := given[f.flag]
 		switch {
 		case ok:
-			if err := f.set(p, text); err != nil {
+			if err := f.set(p, n, text); err != nil {
 				return err
 			}
-		case ask:
-			if err := a.prompt(p, f); err != nil {
+		case ask && f.prompt != "":
+			if err := a.prompt(p, n, f); err != nil {
 				return err
 			}
 		}
@@ -141,8 +159,8 @@ func (a *app) fill(p *profile.Profile, given map[string]string, ask bool) error 
 
 // prompt asks for one field until the answer is valid. An empty answer keeps
 // the current value.
-func (a *app) prompt(p *profile.Profile, f field) error {
-	current := f.get(*p)
+func (a *app) prompt(p *profile.Profile, n int, f field) error {
+	current := f.get(*p, n)
 	for {
 		if current == "" {
 			fmt.Fprintf(a.stdout, "%s: ", f.prompt)
@@ -161,7 +179,7 @@ func (a *app) prompt(p *profile.Profile, f field) error {
 		if text == "" {
 			text = current
 		}
-		if err := f.set(p, text); err != nil {
+		if err := f.set(p, n, text); err != nil {
 			fmt.Fprintln(a.stderr, "error:", err)
 			continue
 		}
@@ -169,9 +187,8 @@ func (a *app) prompt(p *profile.Profile, f field) error {
 	}
 }
 
-// parseFields parses the arguments of add and edit.
-func (a *app) parseFields(command string, args []string) (name string, given map[string]string, err error) {
-	flags := a.flags(command)
+// parseFields parses the arguments of a command that has the fields as flags.
+func parseFields(flags *flag.FlagSet, fields []field, args []string) (name string, given map[string]string, err error) {
 	for _, f := range fields {
 		flags.String(f.flag, "", f.usage)
 	}
@@ -185,7 +202,7 @@ func (a *app) parseFields(command string, args []string) (name string, given map
 }
 
 func (a *app) add(args []string) error {
-	name, given, err := a.parseFields("add", args)
+	name, given, err := parseFields(a.flags("add"), fields, args)
 	if err != nil {
 		return err
 	}
@@ -209,7 +226,7 @@ func (a *app) add(args []string) error {
 		}
 	}
 	p := profile.Profile{Name: name, Listen: profile.DefaultListen, Servers: []profile.Server{{Port: profile.DefaultSSHPort}}}
-	if err := a.fill(&p, given, missing); err != nil {
+	if err := a.fill(&p, 0, fields, given, missing); err != nil {
 		return err
 	}
 	err = a.store.Update(func(profiles []profile.Profile) ([]profile.Profile, error) {
@@ -227,7 +244,9 @@ func (a *app) add(args []string) error {
 }
 
 func (a *app) edit(args []string) error {
-	name, given, err := a.parseFields("edit", args)
+	flags := a.flags("edit")
+	number := flags.Int("server", 1, "`number` of the server to change, as shown by 'list'")
+	name, given, err := parseFields(flags, fields, args)
 	if err != nil {
 		return err
 	}
@@ -235,16 +254,25 @@ func (a *app) edit(args []string) error {
 	if err != nil {
 		return err
 	}
+	delete(given, "server") // It says what to change, and is no change itself
+	if err := checkServerNumber(p, *number); err != nil {
+		return err
+	}
 	if len(given) == 0 && !a.interactive {
 		return usageError{"nothing to change; give at least one flag"}
 	}
-	if err := a.fill(&p, given, len(given) == 0); err != nil {
+	if err := a.fill(&p, *number-1, fields, given, len(given) == 0); err != nil {
 		return err
 	}
-	err = a.store.Update(func(profiles []profile.Profile) ([]profile.Profile, error) {
-		i := profile.Index(profiles, name)
+	return a.replace(p)
+}
+
+// replace saves a changed profile.
+func (a *app) replace(p profile.Profile) error {
+	err := a.store.Update(func(profiles []profile.Profile) ([]profile.Profile, error) {
+		i := profile.Index(profiles, p.Name)
 		if i < 0 {
-			return nil, fmt.Errorf("%w: %q", profile.ErrNotFound, name)
+			return nil, fmt.Errorf("%w: %q", profile.ErrNotFound, p.Name)
 		}
 		profiles[i] = p
 		return profiles, nil
@@ -253,11 +281,69 @@ func (a *app) edit(args []string) error {
 		return err
 	}
 	a.warnAbout(p)
-	fmt.Fprintf(a.stdout, "Saved %s.\n", name)
+	fmt.Fprintf(a.stdout, "Saved %s.\n", p.Name)
 	if status, err := a.runtime.Status(p); err == nil && status.Active() {
 		fmt.Fprintf(a.stdout, "The running tunnel keeps its old settings until you stop and start it.\n")
 	}
 	return nil
+}
+
+func checkServerNumber(p profile.Profile, number int) error {
+	if number < 1 || number > len(p.Servers) {
+		return usageError{fmt.Sprintf("%s has no server number %d; it has %d", p.Name, number, len(p.Servers))}
+	}
+	return nil
+}
+
+// addServer appends a server. Whatever is not given is the same as for the
+// first server.
+func (a *app) addServer(args []string) error {
+	name, given, err := parseFields(a.flags("add-server"), serverFields, args)
+	if err != nil {
+		return err
+	}
+	p, err := a.store.Get(name)
+	if err != nil {
+		return err
+	}
+	_, hasHost := given["host"]
+	if !hasHost && !a.interactive {
+		return usageError{"-host is required"}
+	}
+	server := p.Servers[0]
+	server.Host = ""
+	p.Servers = append(p.Servers, server)
+	if err := a.fill(&p, len(p.Servers)-1, serverFields, given, !hasHost); err != nil {
+		return err
+	}
+	if err := a.replace(p); err != nil {
+		return err
+	}
+	fmt.Fprintf(a.stdout, "On a network that you trust, record the keys of all servers with: autossh-proxy trust %s\n", name)
+	return nil
+}
+
+func (a *app) removeServer(args []string) error {
+	positional, err := parse(a.flags("remove-server"), args, 2, 2)
+	if err != nil {
+		return err
+	}
+	p, err := a.store.Get(positional[0])
+	if err != nil {
+		return err
+	}
+	number, err := strconv.Atoi(positional[1])
+	if err != nil {
+		return usageError{fmt.Sprintf("%q is not a server number", positional[1])}
+	}
+	if err := checkServerNumber(p, number); err != nil {
+		return err
+	}
+	if len(p.Servers) == 1 {
+		return errors.New("this is the only server; use 'remove' to delete the profile")
+	}
+	p.Servers = slices.Delete(p.Servers, number-1, number)
+	return a.replace(p)
 }
 
 func (a *app) list(args []string) error {
@@ -281,7 +367,7 @@ func (a *app) list(args []string) error {
 		return nil
 	}
 	table := tabwriter.NewWriter(a.stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(table, "NAME\tLISTEN\tSERVER\tKEY")
+	fmt.Fprintln(table, "NAME\tLISTEN\t#\tSERVER\tKEY")
 	for _, p := range profiles {
 		for i, server := range p.Servers {
 			name, listen := p.Name, p.Listen
@@ -292,7 +378,7 @@ func (a *app) list(args []string) error {
 			if key == "" {
 				key = "(chosen by ssh)"
 			}
-			fmt.Fprintf(table, "%s\t%s\t%s\t%s\n", name, listen, server, key)
+			fmt.Fprintf(table, "%s\t%s\t%d\t%s\t%s\n", name, listen, i+1, server, key)
 		}
 	}
 	return table.Flush()

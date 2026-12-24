@@ -340,6 +340,122 @@ func TestEditChangesOnlyTheGivenValues(t *testing.T) {
 	}
 }
 
+func TestServers(t *testing.T) {
+	b := newBox(t)
+	b.addHome()
+	b.want(exitUsage, "add-server", "home")
+	b.want(exitOK, "add-server", "home", "-host", "backup.example.com")
+	b.want(exitError, "add-server", "home", "-host", "backup.example.com")
+	b.wantText(b.stderr, "listed twice")
+	b.want(exitOK, "add-server", "home", "-host", "third.example.com", "-user", "bob", "-port", "22", "-key", "-")
+	servers := b.profiles()[0].Servers
+	if want := (profile.Server{Host: "backup.example.com", Port: 2222, User: "alice", Identity: b.key}); len(servers) != 3 || servers[1] != want {
+		t.Errorf("servers are %+v, want %+v second", servers, want)
+	}
+	if want := (profile.Server{Host: "third.example.com", Port: 22, User: "bob"}); servers[2] != want {
+		t.Errorf("the third server is %+v, want %+v", servers[2], want)
+	}
+
+	b.want(exitUsage, "edit", "home", "-server", "2")
+	b.want(exitUsage, "edit", "home", "-server", "4", "-user", "x")
+	b.want(exitOK, "edit", "home", "-server", "2", "-user", "carol")
+	b.want(exitOK, "list")
+	b.wantText(b.stdout, "carol@backup.example.com:2222")
+
+	b.want(exitUsage, "remove-server", "home", "0")
+	b.want(exitUsage, "remove-server", "home", "x")
+	b.want(exitOK, "remove-server", "home", "1")
+	b.want(exitOK, "remove-server", "home", "2")
+	if servers := b.profiles()[0].Servers; len(servers) != 1 || servers[0].User != "carol" {
+		t.Errorf("left with %+v", servers)
+	}
+	b.want(exitError, "remove-server", "home", "1")
+	b.wantText(b.stderr, "only server")
+}
+
+func TestCheckURL(t *testing.T) {
+	b := newBox(t)
+	b.addHome()
+	for _, address := range []string{"example.com", "ftp://example.com", "http://", "http://user:secret@example.com"} {
+		b.want(exitError, "edit", "home", "-check", address)
+	}
+	b.want(exitOK, "edit", "home", "-check", "https://example.com/")
+	if got := b.profiles()[0].CheckURL; got != "https://example.com/" {
+		t.Errorf("the check URL is %q", got)
+	}
+	b.want(exitOK, "edit", "home", "-check", "-")
+	if got := b.profiles()[0].CheckURL; got != "" {
+		t.Errorf("the check URL is still %q", got)
+	}
+}
+
+func TestStatusShowsTheServers(t *testing.T) {
+	b := newBox(t)
+	b.addHome()
+	b.want(exitOK, "add-server", "home", "-host", "backup.example.com")
+	b.fake.SetHostMode("vps.example.com", fakessh.Refused)
+	b.want(exitOK, "start", "home")
+	b.wantText(b.stdout, "through alice@backup.example.com:2222")
+	b.want(exitOK, "status", "home")
+	b.wantText(b.stdout, "1. alice@vps.example.com:2222: ")
+	b.wantText(b.stdout, "Connection refused")
+	b.wantText(b.stdout, "2. alice@backup.example.com:2222: active")
+}
+
+func TestTrust(t *testing.T) {
+	b := newBox(t)
+	b.addHome()
+	b.want(exitOK, "add-server", "home", "-host", "backup.example.com")
+	b.wantText(b.stdout, "autossh-proxy trust home")
+	b.want(exitOK, "trust", "home")
+	b.wantText(b.stdout, "alice@backup.example.com:2222: connected, and its key is recorded")
+	for _, call := range b.fake.Calls() {
+		if !slices.Contains(call.Args, "BatchMode=yes") || !slices.Contains(call.Args, "StrictHostKeyChecking=accept-new") || call.Args[len(call.Args)-1] != "true" {
+			t.Errorf("ssh got %q", call.Args)
+		}
+	}
+
+	b.fake.SetHostMode("backup.example.com", fakessh.ChangedKey)
+	b.want(exitError, "trust", "home")
+	b.wantText(b.stderr, "alice@backup.example.com:2222: the server's key is not the one recorded")
+	b.wantText(b.stderr, "1 of 2 servers")
+}
+
+func TestStartWarnsAboutAServerThatIsNotUsed(t *testing.T) {
+	b := newBox(t)
+	b.addHome()
+	b.want(exitOK, "add-server", "home", "-host", "backup.example.com")
+	b.fake.SetHostMode("vps.example.com", fakessh.ChangedKey)
+	b.want(exitOK, "start", "home")
+	b.wantText(b.stderr, "warning: alice@vps.example.com:2222 is not used: the server's key is not the one recorded")
+}
+
+// systemd must not try again and again next to a tunnel started by hand.
+func TestRunNextToARunningTunnel(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("locking is not supported on Windows")
+	}
+	b := newBox(t)
+	b.addHome()
+	b.want(exitOK, "start", "home")
+	b.want(exitPermanent, "run", "home")
+	b.wantText(b.stderr, "stop it first with: autossh-proxy stop home")
+}
+
+func TestSystemdUnit(t *testing.T) {
+	b := newBox(t)
+	b.want(exitOK, "systemd-unit")
+	b.wantText(b.stdout, " run %i\n")
+	b.wantText(b.stdout, "RestartPreventExitStatus=2 4\n")
+	if strings.Contains(b.stdout, homeVariable) {
+		t.Errorf("the unit sets the default directory:\n%s", b.stdout)
+	}
+	t.Setenv(homeVariable, filepath.Join(b.home, "100% mine"))
+	b.want(exitOK, "systemd-unit")
+	b.wantText(b.stdout, `Environment="`+homeVariable+`=`)
+	b.wantText(b.stdout, `100%% mine"`)
+}
+
 func TestListAndRemove(t *testing.T) {
 	b := newBox(t)
 	b.want(exitOK, "list")

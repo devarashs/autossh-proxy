@@ -46,8 +46,15 @@ jobs:
       - name: Install sshd
         run: command -v sshd || (sudo apt-get update && sudo apt-get install -y openssh-server)
 
-      - name: End-to-end test with a real sshd
+      - name: Start a systemd user manager
+        run: |
+          sudo loginctl enable-linger "$USER"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+
+      - name: End-to-end tests with real sshd servers
         run: go test -race -count=1 -tags e2e -v ./e2e
+        env:
+          E2E_SYSTEMD: "1"
 
       - name: Known vulnerabilities
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...

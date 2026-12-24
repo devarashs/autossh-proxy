@@ -1,10 +1,13 @@
 package tunnel
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/url"
 	"os"
 	"runtime"
 	"syscall"
@@ -49,4 +52,36 @@ func checkListen(address string) error {
 func isAddressInUse(err error) bool {
 	const windows = syscall.Errno(10048) // WSAEADDRINUSE
 	return errors.Is(err, syscall.EADDRINUSE) || runtime.GOOS == "windows" && errors.Is(err, windows)
+}
+
+// errSilent means that the local proxy itself does not answer.
+var errSilent = errors.New("the proxy stopped answering")
+
+// checkPage reports whether a page can be fetched through the proxy at the
+// address. Every reply counts, except a server error: the question is whether
+// the page can be reached.
+func checkPage(ctx context.Context, address, checkURL string) error {
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, checkURL, nil)
+	if err != nil {
+		return err
+	}
+	client := http.Client{
+		Timeout: checkTimeout,
+		// The host name is resolved by the server, not here.
+		Transport:     &http.Transport{Proxy: http.ProxyURL(&url.URL{Scheme: "socks5", Host: address}), DisableKeepAlives: true},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	response, err := client.Do(request)
+	if err != nil {
+		// The error can quote what the other side sent, so it is not shown.
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("cannot reach %s through the tunnel", checkURL)
+	}
+	response.Body.Close()
+	if response.StatusCode >= 500 {
+		return fmt.Errorf("%s answers with HTTP status %d", checkURL, response.StatusCode)
+	}
+	return nil
 }

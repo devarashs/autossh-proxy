@@ -73,3 +73,22 @@ func TestASlowConfigurationIsStoppedCompletely(t *testing.T) {
 	}
 	eventually(t, "the command ends", func() bool { return syscall.Kill(pid, 0) != nil })
 }
+
+func TestAFrozenSSHIsReplaced(t *testing.T) {
+	fake := fakessh.Install(t)
+	s := newFailoverSupervisor(t, fake, "only")
+	s.CheckInterval = 10 * time.Millisecond
+	run(t, s)
+	eventually(t, "the tunnel is up", func() bool { return s.Status().State == StateUp })
+	pid := s.Status().SSHPID
+	if err := syscall.Kill(pid, syscall.SIGSTOP); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(30 * time.Second) // Three checks wait 5 seconds each
+	for s.Status().SSHPID == pid || s.Status().State != StateUp {
+		if time.Now().After(deadline) {
+			t.Fatalf("status is %+v", s.Status())
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}

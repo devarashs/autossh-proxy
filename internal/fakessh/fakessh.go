@@ -21,7 +21,8 @@ const dirVariable = "FAKE_SSH_DIR"
 
 // Modes of the fake, chosen with Fake.SetMode.
 const (
-	Up         = "up"          // Answers as a SOCKS proxy until stopped
+	Up         = "up"          // Works as a SOCKS proxy until stopped
+	NoExit     = "no-exit"     // Like Up, but nothing can be reached through it
 	Hang       = "hang"        // Runs but never listens
 	Deaf       = "deaf"        // Listens but never answers
 	Refused    = "refused"     // The server cannot be reached
@@ -29,6 +30,8 @@ const (
 	JumpLogin  = "jump-login"  // A jump host refuses the key
 	ChangedKey = "changed-key" // The server's key is not the recorded one
 	Stubborn   = "stubborn"    // Like Up, but ignores a request to stop
+	BusyPort   = "busy-port"   // A forward from the user's configuration cannot be opened
+	NewKey     = "new-key"     // Like Up, unless only known keys are accepted
 	UnsavedKey = "unsaved-key" // Like Up, but the server's key cannot be recorded
 )
 
@@ -57,7 +60,11 @@ func Main() {
 	if err := os.Rename(call+".tmp", call); err != nil {
 		panic(err)
 	}
-	mode, err := os.ReadFile(filepath.Join(dir, "mode"))
+	host := hostIn(os.Args[1:])
+	mode, err := os.ReadFile(filepath.Join(dir, "mode-"+host))
+	if err != nil {
+		mode, err = os.ReadFile(filepath.Join(dir, "mode"))
+	}
 	if err != nil {
 		panic(err)
 	}
@@ -70,6 +77,12 @@ func Main() {
 		fail("ssh: connect to host vps.example.com port 22: Connection refused\r\n")
 	case Login:
 		fail("alice@vps.example.com: Permission denied (publickey).\r\n")
+	case BusyPort:
+		fail("bind [127.0.0.1]:5432: Address already in use\r\nCould not request local forwarding.\r\n")
+	case NewKey:
+		if slices.Contains(os.Args, "StrictHostKeyChecking=yes") {
+			fail("No ED25519 host key is known for " + host + " and you have requested strict checking.\r\nHost key verification failed.\r\n")
+		}
 	case JumpLogin:
 		fail("bob@jump: Permission denied (publickey).\r\nConnection closed by UNKNOWN port 65535\r\n")
 	case ChangedKey:
@@ -85,6 +98,9 @@ func Main() {
 		fmt.Fprint(os.Stderr, "Failed to add the host to the list of known hosts (/x).\r\n")
 	}
 
+	if !slices.Contains(os.Args, "-D") { // A single command
+		os.Exit(0)
+	}
 	address := os.Args[slices.Index(os.Args, "-D")+1]
 	listener, err := net.Listen("tcp", address)
 	if err != nil {
@@ -106,8 +122,29 @@ func Main() {
 				time.Sleep(time.Minute)
 			}
 			conn.Write([]byte{5, 0})
+			if string(mode) != NoExit {
+				proxy(conn)
+			}
 		}()
 	}
+}
+
+// proxy serves one SOCKS5 request for an IPv4 address, which is all that the
+// tests need.
+func proxy(client net.Conn) {
+	var request [10]byte
+	if _, err := io.ReadFull(client, request[:]); err != nil || request[3] != 1 {
+		return
+	}
+	port := int(request[8])<<8 | int(request[9])
+	server, err := net.Dial("tcp", net.JoinHostPort(net.IP(request[4:8]).String(), strconv.Itoa(port)))
+	if err != nil {
+		return
+	}
+	defer server.Close()
+	client.Write([]byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0})
+	go io.Copy(server, client)
+	io.Copy(client, server)
 }
 
 // Fake controls the installed fake.
@@ -154,6 +191,12 @@ func (f *Fake) SetMode(mode string) {
 	f.write("mode", mode)
 }
 
+// SetHostMode is like SetMode, for connections to one host.
+func (f *Fake) SetHostMode(host, mode string) {
+	f.t.Helper()
+	f.write("mode-"+host, mode)
+}
+
 // SetConfig sets what the fake prints for 'ssh -G', the settings in effect. An
 // empty text makes it fail, as for a configuration with mistakes.
 func (f *Fake) SetConfig(settings string) {
@@ -190,6 +233,21 @@ func (f *Fake) SettingsRead() int {
 type Call struct {
 	PID  int
 	Args []string
+}
+
+// Host is the server that the run connected to.
+func (c Call) Host() string {
+	return hostIn(c.Args)
+}
+
+// hostIn finds the host in the user@host argument, which a command may follow.
+func hostIn(args []string) string {
+	for _, arg := range slices.Backward(args) {
+		if _, host, found := strings.Cut(arg, "@"); found {
+			return host
+		}
+	}
+	return ""
 }
 
 // Calls returns all runs so far, oldest first.
